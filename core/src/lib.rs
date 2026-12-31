@@ -1,11 +1,14 @@
-//! The app's backend: the torrent session, the addons and saved settings.
+//! The app's backend: the movie database, the torrent session, the addons and saved settings.
 //!
 //! The interface loads this as a library, calls `volna_start` once, and from then on
 //! talks to it over a loopback HTTP address that only it knows.
 
 mod addons;
 mod api;
+mod catalog;
+mod guess;
 mod journal;
+mod secret;
 mod settings;
 mod swarm;
 mod torrent;

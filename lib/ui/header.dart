@@ -25,7 +25,6 @@ class _HeaderState extends State<Header> {
   @override
   Widget build(BuildContext context) {
     final model = widget.model;
-    final catalog = model.catalog;
     // A search started elsewhere, such as from the recent list, shows up in the box.
     if (model.query != _shown) _query.text = _shown = model.query;
     return Container(
@@ -48,8 +47,7 @@ class _HeaderState extends State<Header> {
           ]),
         ),
         Expanded(
-          // Only a catalog can be searched.
-          child: catalog == null ? const SizedBox.shrink() : Center(
+          child: Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 720),
               child: Row(children: [
@@ -68,32 +66,18 @@ class _HeaderState extends State<Header> {
           ),
         ),
         const SizedBox(width: 16),
-        if (catalog != null) ...[
-          if (model.hasKey == false) ...[
-            OutlinedButton(onPressed: () => showKeyDialog(context, model, catalog), child: Text('Add ${catalog.keyName}')),
-            const SizedBox(width: 12),
-          ],
-          IconButton.outlined(
-            tooltip: 'Watch later',
-            isSelected: model.showLater,
-            onPressed: model.toggleWatchLater,
-            icon: Icon(model.showLater ? Icons.star_rounded : Icons.star_outline_rounded),
-          ),
-          const SizedBox(width: 8),
-          IconButton.outlined(
-            tooltip: 'Torrents',
-            isSelected: model.onTorrents,
-            onPressed: model.toggleDownloads,
-            icon: const Icon(Icons.download_rounded),
-          ),
+        for (final (view, label, icon) in const [
+          (Screen.torrents, 'Torrents', Icons.download_rounded),
+          (Screen.addons, 'Addons', Icons.extension_rounded),
+        ]) ...[
+          IconButton.outlined(tooltip: label, isSelected: model.view == view, onPressed: () => model.toggle(view), icon: Icon(icon)),
           const SizedBox(width: 8),
         ],
-        IconButton.outlined(
-          tooltip: 'Addons',
-          isSelected: model.showAddons,
-          onPressed: model.toggleAddons,
-          icon: const Icon(Icons.extension_rounded),
-        ),
+        const SizedBox(width: 4),
+        if (model.hasKey == false)
+          OutlinedButton(onPressed: () => showKeyDialog(context, model), child: const Text('Add TMDB key'))
+        else
+          IconButton.outlined(tooltip: 'TMDB key', onPressed: () => showKeyDialog(context, model), icon: const Icon(Icons.key_rounded)),
       ]),
     );
   }

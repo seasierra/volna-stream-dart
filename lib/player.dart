@@ -8,12 +8,10 @@ import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
-/// What was started: the title it belongs to and the file in its torrent.
+/// What was started: a file in a torrent.
 class NowPlaying {
-  const NowPlaying({required this.key, required this.torrent, required this.file, required this.title});
+  const NowPlaying({required this.torrent, required this.file, required this.title});
 
-  /// The title's key, or null when started from Downloads.
-  final String? key;
   final int torrent;
   final int file;
   final String title;

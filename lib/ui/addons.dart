@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import '../model.dart';
 import '../theme.dart';
 import 'downloads.dart';
-import 'key_dialog.dart';
 
 /// What is installed, with a switch for each addon and a way to install more.
 class AddonsView extends StatelessWidget {
@@ -22,17 +21,17 @@ class AddonsView extends StatelessWidget {
           const Expanded(child: Text('Addons', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700))),
           FilledButton(onPressed: _install, child: const Text('Install from folder')),
           const SizedBox(width: 8),
-          OutlinedButton(onPressed: model.toggleAddons, child: const Text('Close')),
+          OutlinedButton(onPressed: () => model.toggle(Screen.addons), child: const Text('Close')),
         ]),
         const SizedBox(height: 10),
         const Text(
-          'An addon can add a catalog of titles or find magnet links for them. It is a program that runs with your rights on this PC, so install only those you trust.',
+          'An addon finds magnet links for the title you select. It is a program that runs with your rights on this PC, so install only those you trust.',
           style: TextStyle(color: muted),
         ),
         const SizedBox(height: 14),
         if (model.addonsNote.isNotEmpty)
           Padding(padding: const EdgeInsets.only(bottom: 14), child: SelectableText(model.addonsNote, style: const TextStyle(color: danger))),
-        if (model.addons.isEmpty) const Text('None installed. Torrent files and magnet links play without any.', style: TextStyle(color: muted)),
+        if (model.addons.isEmpty) const Text('None installed. The library, the search and your own torrents work without any.', style: TextStyle(color: muted)),
         for (final addon in model.addons) _AddonCard(model, addon, key: ValueKey(addon.id)),
       ]);
 }
@@ -42,7 +41,7 @@ class _AddonCard extends StatelessWidget {
   final AppModel model;
   final Addon addon;
 
-  static const _kinds = {'catalog': 'Catalog', 'magnets': 'Magnet links'};
+  static const _kinds = {'magnets': 'Magnet links'};
 
   @override
   Widget build(BuildContext context) {
@@ -67,13 +66,8 @@ class _AddonCard extends StatelessWidget {
         ]),
         if (addon.description.isNotEmpty) ...[const SizedBox(height: 8), Text(addon.description, style: const TextStyle(color: soft))],
         if (addon.problem != null) ...[const SizedBox(height: 8), SelectableText(addon.problem!, style: const TextStyle(color: danger))],
-        if (addon.credit != null) ...[const SizedBox(height: 8), Text(addon.credit!, style: const TextStyle(color: faint, fontSize: 12))],
         const SizedBox(height: 8),
-        Wrap(spacing: 8, runSpacing: 8, children: [
-          if (addon.keyName != null && addon.enabled)
-            OutlinedButton(onPressed: () => showKeyDialog(context, model, addon), child: Text('Set ${addon.keyName}')),
-          ConfirmButton('Remove', 'Confirm: remove with its data', () => model.removeAddon(addon)),
-        ]),
+        ConfirmButton('Remove', 'Confirm: remove with its data', () => model.removeAddon(addon)),
       ]),
     );
   }

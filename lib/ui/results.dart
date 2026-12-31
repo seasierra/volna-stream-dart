@@ -12,22 +12,20 @@ class Results extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final saved = model.showLater;
-    final titles = saved ? model.later : model.results;
+    final titles = model.results;
     final shown = titles.length;
-    final more = !saved && model.nextPage != null;
-    final status = saved ? (shown == 0 ? 'Nothing saved yet. Star a title to keep it here.' : '') : model.status;
+    final more = model.nextPage != null;
+    final status = model.status;
     return Padding(
       padding: const EdgeInsets.fromLTRB(28, 24, 28, 0),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         // The sort choice drops below the heading when the column is narrow.
         Wrap(alignment: WrapAlignment.spaceBetween, crossAxisAlignment: WrapCrossAlignment.center, spacing: 12, runSpacing: 8, children: [
           Wrap(crossAxisAlignment: WrapCrossAlignment.center, spacing: 12, children: [
-            Text(saved ? 'Watch later' : model.heading, style: const TextStyle(fontSize: 28, height: 36 / 28, fontWeight: FontWeight.w700)),
+            Text(model.heading, style: const TextStyle(fontSize: 28, height: 36 / 28, fontWeight: FontWeight.w700)),
             if (shown > 0) Text(count(shown, 'title'), style: const TextStyle(color: muted, fontSize: 18)),
           ]),
-          // Starred titles stay in the order they were starred.
-          if (!saved) SizedBox(
+          SizedBox(
             width: 240,
             child: Row(children: [
               const Text('Sort  ', style: TextStyle(color: muted, fontSize: 18)),

@@ -4,6 +4,7 @@ import '../model.dart';
 import '../theme.dart';
 import 'downloads.dart';
 import 'magnet_list.dart';
+import 'title_dialog.dart';
 import 'title_parts.dart';
 import 'video.dart';
 
@@ -138,6 +139,7 @@ class _DetailsState extends State<Details> {
     final info = model.info;
     final item = info?.item ?? model.selected!;
     final files = model.files;
+    final entry = model.selectedEntry;
     final shots = info?.shots ?? const <String>[];
     final here = model.selectedIsPlaying;
     final line_ = model.playbackLine;
@@ -155,10 +157,15 @@ class _DetailsState extends State<Details> {
             ]),
           ),
           const SizedBox(width: 12),
-          LaterButton(model, item),
+          if (item.known) LaterButton(model, item),
         ]),
         const SizedBox(height: 12),
         SelectableText(item.title, style: const TextStyle(fontSize: 23, height: 30 / 23, fontWeight: FontWeight.w700)),
+        if (entry != null)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton(onPressed: () => showTitleDialog(context, model, entry), child: Text(item.known ? 'Not this title?' : 'Find its title')),
+          ),
         if (item.original != null) Text(item.original!, style: const TextStyle(color: muted)),
         if (item.genres.isNotEmpty) ...[
           const SizedBox(height: 12),
@@ -219,8 +226,11 @@ class _DetailsState extends State<Details> {
         ],
         if (model.note.isNotEmpty)
           Padding(padding: const EdgeInsets.only(top: 12), child: SelectableText(model.note, style: const TextStyle(color: muted))),
-        const SizedBox(height: 12),
-        MagnetList(model, key: ValueKey('${item.key} ${model.season} ${model.episode}')),
+        // With no addon to list any, it only matters to a title that has nothing to play.
+        if (item.known && (model.finders.isNotEmpty || !model.hasSource)) ...[
+          const SizedBox(height: 12),
+          MagnetList(model, key: ValueKey('${item.key} ${model.season} ${model.episode}')),
+        ],
         if (info != null) ..._about(info),
         const SizedBox(height: 15),
         GridView.count(

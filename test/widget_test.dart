@@ -5,7 +5,7 @@ import 'package:volna_stream/main.dart';
 import 'package:volna_stream/model.dart';
 import 'package:volna_stream/player.dart';
 import 'package:volna_stream/ui/details.dart';
-import 'package:volna_stream/ui/results.dart';
+import 'package:volna_stream/ui/library.dart';
 
 const hash = '0123456789012345678901234567890123456789';
 const link = 'magnet:?xt=urn:btih:$hash&dn=Home+video';
@@ -15,14 +15,13 @@ Map<String, dynamic> film(int id, String title, {int votes = 120}) => <String, d
       'rating': 7.25, 'votes': votes, 'genres': <dynamic>['Drama'], 'poster': null,
     };
 
-Map<String, dynamic> addon(String id, String provides, {bool enabled = true, bool keyed = false}) => <String, dynamic>{
+Map<String, dynamic> addon(String id, String provides, {bool enabled = true}) => <String, dynamic>{
       'id': id, 'name': 'The $id', 'version': '1.0.0', 'description': 'What $id does.', 'program': 'x.exe', 'provides': <dynamic>[provides],
-      'key': keyed ? <String, dynamic>{'name': 'TMDB API key', 'help': '', 'url': null} : null,
-      'credit': null, 'enabled': enabled, 'problem': null,
+      'enabled': enabled, 'problem': null,
     };
 
 class FakeBackend implements Backend {
-  var addons = [addon('catalog', 'catalog', keyed: true), addon('finder', 'magnets')];
+  var addons = [addon('finder', 'magnets')];
   /// Answers `magnets` for one addon; the others give the usual list.
   final finds = <String, List<dynamic>>{};
   var videos = 2;
@@ -70,8 +69,8 @@ class FakeBackend implements Backend {
         return null;
       case 'install_addon':
         if (args['path'] != 'good') throw BackendError('There is no readable addon.json in that folder.');
-        addons = [...addons, addon('catalog', 'catalog')];
-        return 'catalog';
+        addons = [...addons, addon('finder', 'magnets')];
+        return 'finder';
       case 'stream_url':
         throw BackendError('no player in tests');
       case 'has_key':
@@ -112,6 +111,10 @@ class FakeBackend implements Backend {
           // Listed twice, as overlapping pages can.
           'items': [film(1, 'Sample film'), film(2, 'Unrated film', votes: 0), film(1, 'Sample film')],
         };
+      case 'identify':
+        if (offline) throw BackendError('TMDB could not be reached');
+        if (args['torrent'] == 0) return null;
+        return <String, dynamic>{'item': <String, dynamic>{...film(7, 'Sample series'), 'kind': 'tv'}, 'season': 2, 'episode': 3};
       case 'magnets':
         if (offline) throw BackendError('Torrentio could not be reached');
         return <dynamic>[
@@ -123,7 +126,7 @@ class FakeBackend implements Backend {
       case 'title':
         return <String, dynamic>{
           'imdb': 'tt0000001',
-          'item': film(args['id']! as int, 'Sample film'),
+          'item': <String, dynamic>{...film(args['id']! as int, args['kind'] == 'tv' ? 'Sample series' : 'Sample film'), 'kind': args['kind']},
           'tagline': '', 'overview': 'What it is about.', 'runtime': 125, 'seasons': <dynamic>[], 'episodes': 0,
           'makers': <dynamic>['Someone'], 'cast': <dynamic>[], 'backdrop': null, 'shots': <dynamic>[],
         };
@@ -131,7 +134,9 @@ class FakeBackend implements Backend {
         return <String, dynamic>{
           'folder': 'C:\\Sample',
           'items': [
-            <String, dynamic>{'torrent': 0, 'name': 'Sample download', 'state': 'paused', 'error': null, 'done': 5, 'total': 10, 'uploaded': 0, 'down_speed': 0, 'up_speed': 0},
+            <String, dynamic>{'torrent': 0, 'hash': 'f00', 'name': 'Sample download', 'state': 'paused', 'error': null, 'done': 5, 'total': 10, 'uploaded': 0, 'down_speed': 0, 'up_speed': 0},
+            if (present)
+              <String, dynamic>{'torrent': 4, 'hash': 'abc', 'name': 'Sample.Series.S02E03', 'state': torrentState, 'error': null, 'done': 0, 'total': wanted, 'uploaded': 0, 'down_speed': 0, 'up_speed': 0},
           ],
         };
       default:
@@ -187,13 +192,16 @@ void main() {
     final backend = FakeBackend()..keyed = false;
     final model = AppModel(backend: backend, player: PlayerModel());
     await model.start();
+    await model.search();
     expect(model.status, contains('TMDB API key'));
     expect(backend.calls, isNot(contains('search')));
-    await expectLater(model.saveKey(model.catalog!, 'bad'), throwsA(isA<BackendError>()));
+    await expectLater(model.saveKey('bad'), throwsA(isA<BackendError>()));
     expect(model.hasKey, false);
-    await model.saveKey(model.catalog!, 'good');
+    await model.saveKey('good');
     await Future<void>.delayed(Duration.zero);
-    expect((model.hasKey, model.results.length), (true, 2));
+    expect((model.hasKey, model.results.length), (true, 0));
+    await model.search();
+    expect(model.results.length, 2);
     model.dispose();
   });
 
@@ -233,6 +241,7 @@ void main() {
     backend.finds['other'] = <dynamic>[offer('c', 9), offer('a', 5)];
     final model = AppModel(backend: backend, player: PlayerModel());
     await model.start();
+    await model.search();
     await model.select(model.results.first);
     await Future<void>.delayed(Duration.zero);
     expect([for (final o in model.offers!) o.hash], ['c', 'a', 'b']);
@@ -251,18 +260,74 @@ void main() {
     model.dispose();
   });
 
-  testWidgets('without addons, plays torrent files and magnets', (tester) async {
-    tester.view.physicalSize = const Size(1200, 900);
+  test('finds what a torrent holds, and takes the user\'s word over it', () async {
+    final backend = FakeBackend()..keyed = false;
+    final model = AppModel(backend: backend, player: PlayerModel());
+    await model.start();
+    Future<void> settle() => Future<void>.delayed(const Duration(milliseconds: 1));
+    await settle();
+    expect(backend.calls, isNot(contains('identify')), reason: 'not without a key');
+    expect(backend.calls, isNot(contains('search')), reason: 'the app opens with the library');
+    expect(model.library!.single.item.known, false);
+
+    // A torrent added opens beside the library by its name, and as its title once that is found.
+    await model.addMagnet(link);
+    await settle();
+    expect((model.selected!.title, model.torrent, model.files!.files.length), ('Sample.Series.S02E03', 4, 2));
+    await model.saveKey('good');
+    await settle();
+    final entry = model.library!.first;
+    expect((entry.item.key, entry.part), ('tv:7', 'S02E03'));
+    expect((model.selected!.key, model.torrent), ('tv:7', 4));
+    expect(((backend.saved! as Map)['library'] as Map)['abc'], {'item': isA<Map>(), 'season': 2, 'episode': 3});
+    expect(model.library!.last.item.known, false, reason: 'nothing was found for the other');
+
+    // Neither is asked about again.
+    backend.calls.clear();
+    await model.refreshLibrary();
+    await settle();
+    expect(backend.calls, isNot(contains('identify')));
+
+    // Corrected, the panel follows; so it does when the user says it is no title at all.
+    model.setTitle(entry, (await model.findTitles('sample')).first);
+    await settle();
+    expect((model.selected!.key, model.library!.first.item.key, model.torrent), ('movie:1', 'movie:1', 4));
+    model.setTitle(model.library!.first, null);
+    await settle();
+    expect((model.selected!.known, model.torrent), (false, 4));
+    expect(((backend.saved! as Map)['torrents'] as Map).containsValue('abc'), false);
+    await model.stopDownload();
+    expect(model.selected, null);
+    model.dispose();
+  });
+
+  test('asks again later when a torrent could not be looked up', () async {
+    final backend = FakeBackend()..offline = true;
+    final model = AppModel(backend: backend, player: PlayerModel());
+    await model.start();
+    await Future<void>.delayed(Duration.zero);
+    await model.refreshLibrary();
+    await Future<void>.delayed(Duration.zero);
+    expect(backend.calls.where((c) => c == 'identify').length, 1, reason: 'not at once');
+    expect((backend.saved! as Map)['library'], null);
+    backend.offline = false;
+    await model.saveKey('good');
+    await Future<void>.delayed(Duration.zero);
+    expect(((backend.saved! as Map)['library'] as Map).keys, ['f00']);
+    model.dispose();
+  });
+
+  testWidgets('without addons, keeps a library and plays torrents', (tester) async {
+    tester.view.physicalSize = const Size(1400, 1000);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     final backend = FakeBackend()..addons = [];
     final model = AppModel(backend: backend, player: PlayerModel());
     await tester.pumpWidget(VolnaStream(model));
     await model.start();
-    await tester.pump();
+    await tester.pumpAndSettle();
     expect(find.text('Open torrent file'), findsOneWidget);
-    expect(find.text('Search'), findsNothing);
-    expect(find.byTooltip('Watch later'), findsNothing);
+    expect(find.text('Sample download'), findsOneWidget);
     expect(backend.calls, isNot(contains('ask_addon')));
 
     // A single video starts by itself; what goes wrong is told here.
@@ -270,8 +335,11 @@ void main() {
     expect(await model.addFile('C:\\one.torrent'), null);
     expect(backend.sent['add_file'], {'path': 'C:\\one.torrent'});
     expect(backend.sent['stream_url'], {'torrent': 4, 'file': 1});
-    await tester.pump();
+    await tester.pumpAndSettle();
     expect(find.text('no player in tests'), findsOneWidget);
+    expect(find.text('Series · 2024 · S02E03'), findsOneWidget);
+    expect(find.text('Not this title?'), findsOneWidget);
+    expect(find.text('Magnets'), findsNothing, reason: 'no addon lists any');
 
     // Named when the app is started, a link opens the same way.
     backend.videos = 2;
@@ -280,29 +348,38 @@ void main() {
     expect(backend.sent['add_magnet'], {'magnet': link});
     expect((backend.sent['stream_url'], model.torrentNote), (null, ''));
 
-    // Installing a catalog brings the titles; removing it takes them away.
+    // The other is given its title by hand.
+    await tester.tap(find.text('Sample download'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Find its title'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Find'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Unrated film'));
+    await tester.pumpAndSettle();
+    expect((model.selected!.key, model.torrent), ('movie:2', 0));
+
     await tester.tap(find.byTooltip('Addons'));
-    await tester.pump();
+    await tester.pumpAndSettle();
     expect(find.textContaining('None installed'), findsOneWidget);
     await model.installAddon('bad');
-    await tester.pump();
+    await tester.pumpAndSettle();
     expect(find.textContaining('no readable addon.json'), findsOneWidget);
     await model.installAddon('good');
-    await tester.pump();
-    expect(find.text('What catalog does.'), findsOneWidget);
+    await tester.pumpAndSettle();
+    expect(find.text('What finder does.'), findsOneWidget);
     expect(find.textContaining('no readable addon.json'), findsNothing);
-    expect(model.results.length, 2);
-    expect(find.text('Search'), findsOneWidget);
     await tester.tap(find.byType(Switch));
-    await tester.pump();
-    await tester.pump();
-    expect((model.catalog, model.results.length), (null, 0));
+    await tester.pumpAndSettle();
+    expect((model.addons.length, model.finders.length), (1, 0));
     await tester.tap(find.text('Remove'));
     await tester.pump();
     await tester.tap(find.textContaining('Confirm'));
-    await tester.pump();
-    await tester.pump();
+    await tester.pumpAndSettle();
     expect(model.addons, isEmpty);
+    await tester.tap(find.byTooltip('Addons'));
+    await tester.pumpAndSettle();
+    expect(find.text('Open torrent file'), findsOneWidget, reason: 'back at the library');
     expect(tester.takeException(), isNull);
 
     await tester.pumpWidget(const SizedBox());
@@ -318,6 +395,8 @@ void main() {
     final model = AppModel(backend: backend, player: PlayerModel());
     await tester.pumpWidget(VolnaStream(model));
     await model.start();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('All sections'));
     await tester.pumpAndSettle();
     expect(find.text('Sample film'), findsOneWidget);
     expect(find.text('2 titles'), findsOneWidget);
@@ -349,16 +428,17 @@ void main() {
     expect(find.byTooltip('Watch'), findsNothing, reason: 'nothing to watch without a magnet link');
     expect((model.canStart, model.canPause, model.canStop), (false, false, false));
 
-    // Starred, it is listed under Watch later and remembered.
-    await press(inPanel(find.text('Watch later')));
+    // Put in the library, it is there without a torrent, and remembered.
+    await press(inPanel(find.text('Add to library')));
     expect(((backend.saved! as Map)['later'] as List).single['id'], 1);
-    expect(inPanel(find.text('Saved')), findsOneWidget);
-    await press(find.byTooltip('Watch later'));
-    expect(find.text('Unrated film'), findsNothing);
-    await press(find.descendant(of: find.byType(TitleCard), matching: find.text('Saved')));
+    await press(find.text('Library'));
+    expect(find.descendant(of: find.byType(PosterCard), matching: find.text('Sample film')), findsOneWidget);
+    expect(find.byType(PosterCard), findsNWidgets(2));
+    await press(inPanel(find.text('In library')));
     expect((backend.saved! as Map)['later'], isEmpty);
-    expect(find.textContaining('Nothing saved yet'), findsOneWidget);
-    await press(find.byTooltip('Watch later'));
+    expect(find.byType(PosterCard), findsOneWidget);
+    await press(find.text('All sections'));
+    await press(find.text('Sample film'));
 
     expect(backend.sent['magnets'], {'imdb': 'tt0000001', 'season': null, 'episode': null});
     expect(inPanel(find.byType(TextField)), findsNothing);
@@ -421,7 +501,7 @@ void main() {
     await tester.pump();
     await tester.pump();
     expect(backend.sent['add_magnet'], {'magnet': link});
-    await tester.tap(find.text('Delete files'));
+    await tester.tap(find.text('Delete files').first);
     await tester.pump();
     expect(find.text('Confirm: delete for good'), findsOneWidget);
     expect(backend.calls, isNot(contains('remove')));

@@ -66,6 +66,7 @@ pub struct Progress {
 #[derive(Serialize)]
 pub struct Download {
     pub torrent: usize,
+    pub hash: String,
     pub name: String,
     /// `initializing`, `live`, `paused` or `error`.
     pub state: String,
@@ -191,6 +192,15 @@ impl Engine {
         })
     }
 
+    /// What a torrent and its largest video are called; nothing for a torrent without videos.
+    pub fn names(&self, torrent: usize) -> Result<Vec<String>> {
+        let handle = self.handle(torrent)?;
+        let Some(video) = video_files(&handle)?.into_iter().max_by_key(|f| f.size) else { return Ok(Vec::new()) };
+        let video = Folder::new(&video.name).file_stem().map(|n| n.to_string_lossy().into_owned());
+        // A torrent of one file is named after it, ending and all.
+        Ok(handle.name().into_iter().chain(video).collect())
+    }
+
     pub fn downloads(&self) -> Downloads {
         let handles: Vec<_> = self
             .session
@@ -301,6 +311,7 @@ fn describe(torrent: usize, handle: &ManagedTorrent) -> Download {
     let bytes = |mib: f64| (mib * 1024.0 * 1024.0) as u64;
     Download {
         torrent,
+        hash: handle.info_hash().as_string(),
         name: handle.name().unwrap_or_else(|| format!("Torrent {torrent}")),
         state: stats.state.to_string(),
         error: stats.error.clone(),
@@ -609,6 +620,8 @@ mod tests {
         let engine = Engine::start(folder.clone(), state.clone()).await.unwrap();
         let release = engine.add(bytes).await.unwrap();
         assert_eq!(release.files.len(), 1);
+        assert_eq!(engine.names(release.torrent).unwrap(), ["sample.mp4", "sample"]);
+        assert_eq!(engine.downloads().items[0].hash, release.hash);
         assert_eq!(engine.downloads().items[0].total, 0, "nothing is selected yet");
         assert_eq!(engine.lookup(&release.hash), Some(release.torrent));
         engine.download(release.torrent, &[0]).await.unwrap();

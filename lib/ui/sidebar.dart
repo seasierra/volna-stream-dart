@@ -17,8 +17,13 @@ class Sidebar extends StatelessWidget {
         TextButton(onPressed: onPressed, child: Text(action, style: const TextStyle(fontSize: 12))),
       ]);
 
-  Widget _section(Section? section) {
-    final selected = model.section?.id == section?.id;
+  Widget _section(Section? section) => _entry(
+        section?.label ?? 'All sections',
+        model.view == Screen.titles && model.section?.id == section?.id,
+        () => model.chooseSection(section),
+      );
+
+  Widget _entry(String label, bool selected, VoidCallback onPressed) {
     return Padding(
       padding: const EdgeInsets.only(top: 4),
       child: TextButton(
@@ -29,8 +34,8 @@ class Sidebar extends StatelessWidget {
           foregroundColor: selected ? Colors.white : const Color(0xFFB4BDCB),
           backgroundColor: selected ? chosen : Colors.transparent,
         ),
-        onPressed: () => model.chooseSection(section),
-        child: Text(section?.label ?? 'All sections'),
+        onPressed: onPressed,
+        child: Text(label),
       ),
     );
   }
@@ -41,6 +46,8 @@ class Sidebar extends StatelessWidget {
       width: 220,
       decoration: const BoxDecoration(border: Border(right: BorderSide(color: line))),
       child: ListView(padding: const EdgeInsets.all(14), children: [
+        _entry('Library', model.view == Screen.library, () => model.show(Screen.library)),
+        const Divider(height: 25, color: line),
         if (model.recent.isNotEmpty) ...[
           _head('Recent searches', 'Clear', model.clearRecent),
           Wrap(spacing: 6, runSpacing: 6, children: [

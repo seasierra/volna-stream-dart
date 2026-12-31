@@ -11,6 +11,8 @@ use serde::Serialize;
 use serde_json::Value;
 use url::Url;
 
+use crate::guess::{guesses, plain, Guess};
+
 const API: &str = "https://api.themoviedb.org/3";
 const IMAGES: &str = "https://image.tmdb.org/t/p/";
 /// TMDB serves no pages past this one.
@@ -96,6 +98,14 @@ pub struct Info {
     pub cast: Vec<String>,
     pub backdrop: Option<String>,
     pub shots: Vec<String>,
+}
+
+/// The title a torrent was found to hold.
+#[derive(Serialize)]
+pub struct Match {
+    pub item: Item,
+    pub season: Option<u64>,
+    pub episode: Option<u64>,
 }
 
 type Genres = Vec<(u64, String)>;
@@ -217,6 +227,21 @@ fn discovery(kind: Kind, sort: &str, genre: Option<&str>, today: &str) -> Vec<(&
     wanted
 }
 
+/// The title a name means, out of what searching for it gave; none if nothing fits well.
+fn pick(mut items: Vec<Item>, guess: &Guess) -> Option<Item> {
+    let wanted = plain(&guess.title);
+    let same = |i: &Item| plain(&i.title) == wanted || i.original.as_deref().is_some_and(|o| plain(o) == wanted);
+    let near = |i: &Item| guess.year.zip(i.date.get(..4).and_then(|y| y.parse().ok())).is_some_and(|(a, b): (u64, u64)| a.abs_diff(b) <= 1);
+    let at = items
+        .iter()
+        .position(|i| same(i) && (guess.year.is_none() || near(i)))
+        // The name may be in a language the database did not answer in.
+        .or_else(|| items.iter().position(near))
+        // A series' torrent can give the year of its season, and numbered episodes leave little doubt.
+        .or_else(|| guess.series.then(|| items.iter().position(same).or((!items.is_empty()).then_some(0)))?)?;
+    Some(items.swap_remove(at))
+}
+
 fn info(value: &Value, kind: Kind) -> Result<Info> {
     let item = item(value, Some(kind), &HashMap::new()).context("TMDB sent no such title")?;
     let crew = list(&value["credits"]["crew"]);
@@ -336,6 +361,19 @@ impl Catalog {
         Ok(Page { items, next: (page < pages.min(LAST_PAGE)).then_some(page + 1) })
     }
 
+    /// The title a torrent holds, judging by its names, the best first.
+    pub async fn identify(&self, key: &str, names: &[String], language: &str) -> Result<Option<Match>> {
+        let this_year = today()[..4].parse()?;
+        for guess in names.iter().flat_map(|n| guesses(n, this_year)) {
+            let section = guess.series.then_some("tv");
+            let page = self.search(key, &guess.title, section, "popular", 1, language).await?;
+            if let Some(item) = pick(page.items, &guess) {
+                return Ok(Some(Match { item, season: guess.season, episode: guess.episode }));
+            }
+        }
+        Ok(None)
+    }
+
     /// Everything shown about one title.
     pub async fn title(&self, key: &str, kind: &str, id: u64, language: &str) -> Result<Info> {
         let kind = Kind::parse(kind).context("unknown kind of title")?;
@@ -371,6 +409,24 @@ mod tests {
         assert_eq!(film.genres, ["Drama"]);
         assert_eq!(film.poster.as_deref(), Some("https://image.tmdb.org/t/p/w342/a.jpg"));
         assert_eq!((items[1].kind, items[1].original.as_deref(), items[1].poster.as_deref()), ("tv", None, None));
+    }
+
+    #[test]
+    fn picks_the_title_a_name_means() {
+        let film = |id: u64, title: &str, original: &str, date: &str| {
+            item(&json!({ "id": id, "title": title, "original_title": original, "release_date": date }), Some(Kind::Movie), &HashMap::new()).unwrap()
+        };
+        let listed = || vec![film(1, "Дюна", "Dune: Part Two", "2024-02-27"), film(2, "Дюна", "Dune", "2021-09-15"), film(3, "Дюна", "Dune", "1984-12-14")];
+        let id = |title: &str, year, series| {
+            pick(listed(), &Guess { title: title.into(), year, series, season: None, episode: None }).map(|i| i.id)
+        };
+        assert_eq!(id("Dune", Some(1984), false), Some(3));
+        assert_eq!(id("dune", None, false), Some(2));
+        assert_eq!(id("Dyuna", Some(2020), false), Some(2), "by its year alone");
+        assert_eq!(id("Dune", Some(1995), false), None);
+        assert_eq!(id("Holiday clip", None, false), None);
+        assert_eq!(id("Holiday clip", None, true), Some(1));
+        assert!(pick(Vec::new(), &Guess { title: "x".into(), year: None, series: true, season: None, episode: None }).is_none());
     }
 
     #[test]

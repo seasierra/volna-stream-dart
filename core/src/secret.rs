@@ -1,13 +1,23 @@
 //! The user's TMDB API key, kept between runs and encrypted by Windows for the current user.
 
-use std::{fs, io::ErrorKind, path::Path, ptr};
+use std::{fs, io::ErrorKind, path::Path};
+#[cfg(windows)]
+use std::ptr;
 
 use anyhow::{bail, Context, Result};
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::LocalFree,
     Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB},
 };
 
+/// Elsewhere the rest of the core can still be tested.
+#[cfg(not(windows))]
+fn transform(_: &[u8], _: bool) -> Result<Vec<u8>> {
+    bail!("keys are only kept on Windows")
+}
+
+#[cfg(windows)]
 fn transform(input: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     let source = CRYPT_INTEGER_BLOB { cbData: input.len().try_into()?, pbData: input.as_ptr().cast_mut() };
     let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: ptr::null_mut() };
@@ -48,7 +58,7 @@ pub fn load(path: &Path) -> Result<String> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

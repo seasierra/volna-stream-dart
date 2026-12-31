@@ -33,7 +33,7 @@ AppModel _model(String? opening) {
   final model = AppModel(
     backend: backend,
     player: PlayerModel(logPath: p.join(data, 'player.log')),
-    // The system's language, where the catalog has it; it answers in English otherwise.
+    // The system's language, where the database has it; it answers in English otherwise.
     language: WidgetsBinding.instance.platformDispatcher.locale.toLanguageTag(),
   );
   unawaited(model.start());

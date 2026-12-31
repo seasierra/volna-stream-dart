@@ -14,7 +14,7 @@ use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, OnceCell};
 
-use crate::{addons::Addons, journal::Journal, settings, torrent};
+use crate::{addons::Addons, catalog::Catalog, journal::Journal, secret, settings, torrent};
 
 #[derive(Deserialize)]
 pub struct Options {
@@ -28,6 +28,7 @@ pub struct Options {
 struct App {
     options: Options,
     engine: OnceCell<torrent::Engine>,
+    catalog: Catalog,
     addons: Addons,
     /// Saves happen one at a time.
     saving: Mutex<()>,
@@ -35,6 +36,18 @@ struct App {
 }
 
 impl App {
+    fn key_file(&self) -> PathBuf {
+        self.options.data_dir.join("tmdb.dat")
+    }
+
+    fn key(&self) -> Result<String> {
+        let key = secret::load(&self.key_file())?;
+        if key.is_empty() {
+            bail!("Add your TMDB API key to search.");
+        }
+        Ok(key)
+    }
+
     async fn engine(&self) -> Result<&torrent::Engine> {
         let data = &self.options.data_dir;
         self.engine
@@ -45,6 +58,38 @@ impl App {
 
 fn args<T: DeserializeOwned>(value: Value) -> Result<T> {
     Ok(serde_json::from_value(value)?)
+}
+
+#[derive(Deserialize)]
+struct Key {
+    key: String,
+}
+
+#[derive(Deserialize)]
+struct Language {
+    language: String,
+}
+
+#[derive(Deserialize)]
+struct Search {
+    query: String,
+    section: Option<String>,
+    sort: String,
+    page: Option<u64>,
+    language: String,
+}
+
+#[derive(Deserialize)]
+struct Wanting {
+    kind: String,
+    id: u64,
+    language: String,
+}
+
+#[derive(Deserialize)]
+struct Identify {
+    torrent: usize,
+    language: String,
 }
 
 /// A question for an addon.
@@ -119,6 +164,32 @@ struct Save {
 
 async fn run(app: &App, command: &str, body: Value) -> Result<Value> {
     Ok(match command {
+        "has_key" => json!(!secret::load(&app.key_file())?.is_empty()),
+        "save_key" => {
+            let key = args::<Key>(body)?.key.trim().to_owned();
+            if key.is_empty() {
+                bail!("The key is empty.");
+            }
+            // Only a key TMDB accepts is kept.
+            app.catalog.check(&key).await?;
+            let _one = app.saving.lock().await;
+            json!(secret::save(&app.key_file(), &key)?)
+        }
+        "sections" => json!(app.catalog.sections(&app.key()?, &args::<Language>(body)?.language).await?),
+        "search" => {
+            let a: Search = args(body)?;
+            let page = a.page.unwrap_or(1);
+            json!(app.catalog.search(&app.key()?, &a.query, a.section.as_deref(), &a.sort, page, &a.language).await?)
+        }
+        "title" => {
+            let a: Wanting = args(body)?;
+            json!(app.catalog.title(&app.key()?, &a.kind, a.id, &a.language).await?)
+        }
+        "identify" => {
+            let a: Identify = args(body)?;
+            let names = app.engine().await?.names(a.torrent)?;
+            json!(app.catalog.identify(&app.key()?, &names, &a.language).await?)
+        }
         "addons" => json!(app.addons.list()),
         "ask_addon" => {
             let a: Ask = args(body)?;
@@ -188,7 +259,7 @@ async fn handle(
 pub async fn serve(options: Options) -> Result<String> {
     let journal = Journal::open(options.data_dir.join("torrents.log"));
     let addons = Addons::new(options.addons_dir.clone(), options.data_dir.join("addon-data"));
-    let app = Arc::new(App { options, engine: OnceCell::new(), addons, saving: Mutex::new(()), journal });
+    let app = Arc::new(App { options, engine: OnceCell::new(), catalog: Catalog::default(), addons, saving: Mutex::new(()), journal });
     let token = crate::token()?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}/{token}", listener.local_addr()?);

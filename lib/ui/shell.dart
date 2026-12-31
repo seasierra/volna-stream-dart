@@ -7,6 +7,7 @@ import 'addons.dart';
 import 'details.dart';
 import 'downloads.dart';
 import 'header.dart';
+import 'library.dart';
 import 'results.dart';
 import 'sidebar.dart';
 import 'video.dart';
@@ -23,23 +24,23 @@ class Shell extends StatelessWidget {
         final playing = model.player.now;
         final video = model.player.video;
         // The torrents and the selected title show the video themselves.
-        final shown = model.onTorrents || (!model.showAddons && model.selectedIsPlaying);
+        final shown = model.view == Screen.torrents || (model.view != Screen.addons && model.selectedIsPlaying);
         return Scaffold(
           body: Column(children: [
             Header(model),
             Expanded(
               child: Stack(children: [
                 Positioned.fill(
-                  child: model.showAddons
+                  child: model.view == Screen.addons
                       ? AddonsView(model)
-                      : model.onTorrents
+                      : model.view == Screen.torrents
                       ? Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                           Expanded(flex: 2, child: Downloads(model)),
                           if (playing != null && video != null) Expanded(flex: 3, child: _Stage(model, playing.title, video)),
                         ])
                       : Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                           Sidebar(model),
-                          Expanded(child: Results(model)),
+                          Expanded(child: model.view == Screen.library ? LibraryView(model) : Results(model)),
                           SizedBox(
                             width: (MediaQuery.sizeOf(context).width * 0.365).clamp(360.0, 560.0),
                             child: model.selected == null ? const NoDetails() : Details(model, key: ValueKey(model.selected!.key)),

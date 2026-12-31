@@ -30,18 +30,6 @@ const PATIENCE: Duration = Duration::from_secs(90);
 const MANIFEST: &str = "addon.json";
 /// An addon with a file of this name in its folder is turned off.
 const OFF: &str = "off";
-/// The kind of addon of which one at a time is in use.
-const CATALOG: &str = "catalog";
-
-/// What the user is asked for when an addon needs a key.
-#[derive(Serialize, Deserialize, Debug)]
-pub struct Key {
-    pub name: String,
-    #[serde(default)]
-    pub help: String,
-    pub url: Option<String>,
-}
-
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Manifest {
     /// Also the name of the addon's folder.
@@ -53,10 +41,8 @@ pub struct Manifest {
     pub description: String,
     /// A file in the addon's folder.
     pub program: String,
-    /// `catalog` and `magnets` are understood.
+    /// `magnets` is understood.
     pub provides: Vec<String>,
-    pub key: Option<Key>,
-    pub credit: Option<String>,
 }
 
 #[derive(Serialize, Debug)]
@@ -217,8 +203,6 @@ impl Addons {
                             description: String::new(),
                             program: String::new(),
                             provides: Vec::new(),
-                            key: None,
-                            credit: None,
                         },
                         enabled: false,
                         problem: Some(format!("{error:#}")),
@@ -295,19 +279,10 @@ impl Addons {
         if mark.exists() {
             fs::remove_file(mark)?;
         }
-        // Titles come from one catalog, so the one just chosen takes over.
-        let listed = self.list();
-        let catalog = |a: &Installed| a.manifest.provides.iter().any(|p| p == CATALOG);
-        if listed.iter().any(|a| a.manifest.id == id && catalog(a)) {
-            for other in listed.iter().filter(|a| a.manifest.id != id && a.enabled && catalog(a)) {
-                fs::write(self.folder.join(&other.manifest.id).join(OFF), "")?;
-                stop(running, &other.manifest.id).await;
-            }
-        }
         Ok(())
     }
 
-    /// Removes an addon and what it saved, such as a key.
+    /// Removes an addon and what it saved.
     pub async fn remove(&self, id: &str) -> Result<()> {
         let mut running = self.running.lock().await;
         let place = self.place(id)?;
@@ -378,25 +353,24 @@ mod tests {
         let root = root("install");
         let addons = Addons::new(root.join("addons"), root.join("data"));
         assert!(addons.list().is_empty());
-        write(&root.join("one"), "first", "catalog", "old");
-        write(&root.join("two"), "second", "catalog", "");
+        write(&root.join("one"), "first", "magnets", "old");
+        write(&root.join("two"), "second", "magnets", "");
         write(&root.join("three"), "finder", "magnets", "");
         for source in ["one", "three", "two"] {
             addons.install(&root.join(source)).await.unwrap();
         }
         let state = || addons.list().into_iter().map(|a| (a.manifest.id, a.enabled)).collect::<Vec<_>>();
         let expect = |on: [bool; 3]| ["finder", "first", "second"].map(str::to_owned).into_iter().zip(on).collect::<Vec<_>>();
-        assert_eq!(state(), expect([true, false, true]), "one catalog at a time");
-        addons.enable("first", true).await.unwrap();
+        assert_eq!(state(), expect([true, true, true]));
         addons.enable("finder", false).await.unwrap();
-        assert_eq!(state(), expect([false, true, false]));
+        assert_eq!(state(), expect([false, true, true]));
         assert!(addons.ask("finder", "magnets", json!({})).await.unwrap_err().to_string().contains("turned off"));
 
         // A new copy replaces the program and keeps what the addon saved.
         let saved = root.join("data").join("first").join("key");
         fs::create_dir_all(saved.parent().unwrap()).unwrap();
         fs::write(&saved, "k").unwrap();
-        write(&root.join("one"), "first", "catalog", "new");
+        write(&root.join("one"), "first", "magnets", "new");
         assert_eq!(addons.install(&root.join("one")).await.unwrap(), "first");
         assert_eq!(fs::read_to_string(root.join("addons/first/program")).unwrap(), "new");
         assert!(saved.exists());

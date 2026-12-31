@@ -34,7 +34,7 @@ class Divide extends StatelessWidget {
   Widget build(BuildContext context) => const SizedBox(width: 1, height: 16, child: ColoredBox(color: outline));
 }
 
-/// Stars a title to watch later, or takes the star away.
+/// Puts a title in the library, or takes it out. One with a torrent is there as long as the torrent is.
 class LaterButton extends StatelessWidget {
   const LaterButton(this.model, this.item, {super.key});
   final AppModel model;
@@ -42,7 +42,8 @@ class LaterButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final saved = model.isLater(item.key);
+    final fixed = model.hasTorrent(item.key);
+    final saved = fixed || model.isLater(item.key);
     return Semantics(
       toggled: saved,
       child: OutlinedButton(
@@ -57,11 +58,11 @@ class LaterButton extends StatelessWidget {
           visualDensity: VisualDensity.standard,
           textStyle: const TextStyle(fontFamily: 'Segoe UI', fontSize: 13, fontWeight: FontWeight.w600),
         ),
-        onPressed: () => model.toggleLater(item),
+        onPressed: fixed ? null : () => model.toggleLater(item),
         child: Row(mainAxisSize: MainAxisSize.min, children: [
-          Icon(saved ? Icons.star_rounded : Icons.star_outline_rounded, size: 14),
+          Icon(saved ? Icons.check_rounded : Icons.add_rounded, size: 14),
           const SizedBox(width: 6),
-          Flexible(child: Text(saved ? 'Saved' : 'Watch later', maxLines: 1, overflow: TextOverflow.ellipsis)),
+          Flexible(child: Text(saved ? 'In library' : 'Add to library', maxLines: 1, overflow: TextOverflow.ellipsis)),
         ]),
       ),
     );

@@ -2,6 +2,7 @@
 library;
 
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
@@ -10,7 +11,7 @@ import 'player.dart';
 
 typedef Json = Map<String, dynamic>;
 
-/// A movie or a series, as the catalog lists it.
+/// A movie or a series, as the database lists it.
 class Item {
   Item(Json json)
       : kind = json['kind'] as String,
@@ -22,6 +23,17 @@ class Item {
         votes = json['votes'] as int,
         genres = (json['genres'] as List).cast<String>(),
         poster = json['poster'] as String?;
+
+  /// Stands for a torrent that is of no known title.
+  Item.unknown(String hash, this.title)
+      : kind = 'file',
+        id = int.parse(hash.substring(0, min(12, hash.length)), radix: 16),
+        original = null,
+        date = '',
+        rating = 0,
+        votes = 0,
+        genres = const [],
+        poster = null;
   final String kind, title, date;
   final String? original, poster;
   final int id, votes;
@@ -31,12 +43,14 @@ class Item {
   /// Movies and series are numbered apart.
   String get key => '$kind:$id';
 
-  String get kindName => kind == 'tv' ? 'Series' : 'Movie';
+  bool get known => kind != 'file';
+
+  String get kindName => switch (kind) { 'tv' => 'Series', 'movie' => 'Movie', _ => 'Video' };
 
   /// What heads a title: what it is and when it came out.
   List<String> get headline => [kindName, if (date.length >= 4) date.substring(0, 4)];
 
-  String get score => votes == 0 ? 'Not rated' : '★ ${rating.toStringAsFixed(1)}';
+  String get score => !known ? '' : votes == 0 ? 'Not rated' : '★ ${rating.toStringAsFixed(1)}';
 
   Json toJson() => {
         'kind': kind, 'id': id, 'title': title, 'original': original, 'date': date,
@@ -132,7 +146,7 @@ class Files {
   final List<VideoFile> files;
 }
 
-/// A program that adds a catalog of titles or a source of magnet links.
+/// A program that finds magnet links for titles.
 class Addon {
   Addon(Json json)
       : id = json['id'] as String,
@@ -140,22 +154,39 @@ class Addon {
         version = json['version'] as String,
         description = json['description'] as String,
         provides = (json['provides'] as List).cast<String>(),
-        keyName = (json['key'] as Json?)?['name'] as String?,
-        keyHelp = (json['key'] as Json?)?['help'] as String? ?? '',
-        keyUrl = (json['key'] as Json?)?['url'] as String?,
-        credit = json['credit'] as String?,
         enabled = json['enabled'] as bool,
         problem = json['problem'] as String?;
-  final String id, name, version, description, keyHelp;
+  final String id, name, version, description;
   final List<String> provides;
-
-  /// What to call the key it needs, if it needs one, and where to get it.
-  final String? keyName, keyUrl;
-  final String? credit;
   final bool enabled;
 
   /// Why it cannot be used.
   final String? problem;
+}
+
+/// A torrent in the user's library, and the title it was found to hold.
+class Entry {
+  Entry(Json json, Json? found)
+      : match = switch (found?['item']) { final Json item => Item(item), _ => null },
+        part = _part(found),
+        torrent = json['torrent'] as int,
+        hash = json['hash'] as String,
+        name = json['name'] as String,
+        done = json['done'] as int,
+        total = json['total'] as int;
+  final int torrent, done, total;
+  final String hash, name;
+  final Item? match;
+
+  /// Which part of a series it is, such as `S01E02`; empty for all else.
+  final String part;
+
+  static String _part(Json? found) {
+    String two(String letter, Object? number) => number == null ? '' : '$letter${'$number'.padLeft(2, '0')}';
+    return found?['season'] == null ? '' : two('S', found!['season']) + two('E', found['episode']);
+  }
+
+  late final Item item = match ?? Item.unknown(hash, name);
 }
 
 /// How a torrent's download is going.
@@ -231,12 +262,19 @@ String magnetName(String link) {
   return name == null || name.isEmpty ? 'Unnamed torrent' : name;
 }
 
+/// What fills the window.
+enum Screen { library, titles, torrents, addons }
+
 class AppModel extends ChangeNotifier {
   AppModel({required this.backend, required this.player, this.language = 'en-US'}) {
     player.addListener(notifyListeners);
   }
 
   static const _recentLimit = 12;
+  static const _noKey = 'Add your TMDB API key to search movies and series.';
+
+  /// How long to wait before asking again about a torrent when the database could not be asked.
+  static const _again = Duration(minutes: 2);
 
   final Backend backend;
   final PlayerModel player;
@@ -248,13 +286,10 @@ class AppModel extends ChangeNotifier {
   List<Addon> addons = [];
   String addonsNote = '';
 
-  /// Where titles come from. Without one the app only opens torrent files and magnet links.
-  Addon? get catalog => addons.where((a) => a.enabled && a.provides.contains('catalog')).firstOrNull;
-
   /// Who is asked for a title's magnet links.
   List<Addon> get finders => [for (final a in addons) if (a.enabled && a.provides.contains('magnets')) a];
 
-  /// Whether the catalog has the key it needs; null until it has said.
+  /// Whether a database key is saved; null until the core has said.
   bool? hasKey;
 
   List<String> recent = [];
@@ -301,18 +336,26 @@ class AppModel extends ChangeNotifier {
   Transfer? _playingTransfer;
   bool busy = false;
 
-  bool showDownloads = false;
-  bool showLater = false;
-  bool showAddons = false;
+  Screen view = Screen.library;
 
-  /// The torrents are on screen, as they always are when there are no titles to show.
-  bool get onTorrents => !showAddons && (showDownloads || catalog == null);
+  /// Where to return from a view that a button opens: the library or the titles.
+  Screen _behind = Screen.library;
+
+  /// The user's torrents, the newest first; null until listed.
+  List<Entry>? library;
+  String _listed = '';
+
+  /// What each torrent holds, by info hash: a title under `item`, which is null if none was found
+  /// or the user said there is none, and a series' season and episode.
+  final _matches = <String, Json>{};
+  final _asked = <String, DateTime>{};
+  bool _matching = false;
 
   /// The torrent last opened from a file or a link, and how that or playing from the list went.
   Files? opened;
   String torrentNote = '';
 
-  /// Titles starred to watch later, newest first, as they looked when last seen.
+  /// Titles the user put in the library, newest first, as they looked when last seen.
   List<Item> later = [];
 
   Timer? _ticker;
@@ -322,7 +365,13 @@ class AppModel extends ChangeNotifier {
   Future<void> start() async {
     await _loadSettings();
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) => tick());
+    try {
+      hasKey = await backend.call('has_key') as bool;
+    } catch (error) {
+      status = 'The saved key could not be read: $error';
+    }
     await _loadAddons();
+    await refreshLibrary();
   }
 
   @override
@@ -337,58 +386,15 @@ class AppModel extends ChangeNotifier {
   Future<dynamic> _ask(Addon addon, String method, [Map<String, Object?> args = const {}]) =>
       backend.call('ask_addon', {'addon': addon.id, 'method': method, 'args': args});
 
-  /// Asks the catalog; there is one wherever titles are shown.
-  Future<dynamic> _askCatalog(String method, Map<String, Object?> args) async {
-    final from = catalog;
-    if (from == null) throw BackendError('No catalog addon is on.');
-    return _ask(from, method, {...args, 'language': language});
-  }
-
-  String get _noKey => 'Add your ${catalog?.keyName} to search movies and series.';
-
-  /// Reads what is installed. The titles are listed afresh if the catalog is another one, or `changed`.
-  Future<void> _loadAddons({String? changed}) async {
-    final before = catalog?.id;
+  Future<void> _loadAddons() async {
     try {
       addons = [for (final a in await backend.call('addons') as List) Addon(a as Json)];
     } catch (error) {
       addonsNote = 'The addons could not be listed: $error';
     }
-    if (catalog?.id != before || (changed != null && changed == before)) {
-      await _openCatalog();
-    } else {
-      notifyListeners();
-      // The magnets come from other addons now.
-      if (info != null) unawaited(findOffers());
-    }
-  }
-
-  Future<void> _openCatalog() async {
-    _search++;
-    _listing++;
-    selected = null;
-    info = null;
-    section = null;
-    tree = null;
-    results = [];
-    nextPage = null;
-    loading = false;
-    hasKey = null;
-    status = '';
     notifyListeners();
-    final from = catalog;
-    if (from == null) return;
-    try {
-      final keyed = from.keyName == null || await _ask(from, 'has_key') as bool;
-      if (catalog?.id != from.id) return;
-      hasKey = keyed;
-    } catch (error) {
-      if (catalog?.id != from.id) return;
-      status = 'The saved key could not be read: $error';
-      notifyListeners();
-      return;
-    }
-    await search();
+    // The magnets may come from other addons now.
+    if (info != null) unawaited(findOffers());
   }
 
   /// Installs the addon in a folder, or a new copy of one.
@@ -401,29 +407,131 @@ class AppModel extends ChangeNotifier {
 
   Future<void> _changeAddon(String command, Map<String, Object?> args) async {
     addonsNote = '';
-    String? changed;
     try {
-      final answer = await backend.call(command, args);
-      if (command == 'install_addon') changed = answer as String;
+      await backend.call(command, args);
     } catch (error) {
       addonsNote = '$error';
     }
-    await _loadAddons(changed: changed);
+    await _loadAddons();
   }
 
-  /// Hands a key to an addon, which keeps it if it works. Throws if not.
-  Future<void> saveKey(Addon addon, String key) async {
-    await _ask(addon, 'save_key', {'key': key});
-    if (catalog?.id == addon.id) {
-      hasKey = true;
-      tree = null;
-      notifyListeners();
-      unawaited(search());
-    } else if (info != null) {
-      unawaited(findOffers());
+  // Library
+
+  /// Lists the torrents, and looks up those not seen before.
+  Future<void> refreshLibrary() async {
+    final List<Json> items;
+    try {
+      items = ((await backend.call('downloads') as Json)['items'] as List).cast<Json>();
+    } catch (error) {
+      if (library == null) torrentNote = '$error';
+      return;
     }
+    final text = '$items';
+    if (library == null || text != _listed) {
+      _listed = text;
+      _build(items);
+      notifyListeners();
+    }
+    unawaited(_matchAll());
   }
 
+  void _build(List<Json> items) => library = [
+        for (final json in items.reversed) Entry(json, _matches[json['hash']]),
+      ];
+
+  Future<void> _matchAll() async {
+    if (_matching || hasKey != true) return;
+    _matching = true;
+    for (final entry in [...?library]) {
+      final last = _asked[entry.hash];
+      if (_matches.containsKey(entry.hash) || (last != null && DateTime.now().difference(last) < _again)) continue;
+      _asked[entry.hash] = DateTime.now();
+      try {
+        final found = await _identify(entry);
+        // The user may have said what it is meanwhile.
+        if (!_matches.containsKey(entry.hash)) _setMatch(entry, found);
+      } catch (_) {
+        // Asked again later; until then the torrent goes by its name.
+      }
+    }
+    _matching = false;
+  }
+
+  Future<Json> _identify(Entry entry) async {
+    // Magnets chosen for a title before there was a library say which it is.
+    final key = _torrents.entries.where((t) => t.value == entry.hash).firstOrNull?.key.split(':');
+    if (key != null) {
+      final page = await backend.call('title', {'kind': key[0], 'id': int.parse(key[1]), 'language': language}) as Json;
+      return {'item': page['item']};
+    }
+    return await backend.call('identify', {'torrent': entry.torrent, 'language': language}) as Json? ?? {'item': null};
+  }
+
+  void _setMatch(Entry entry, Json match) {
+    _matches[entry.hash] = match;
+    final shown = selected != null && torrent == entry.torrent;
+    library = [
+      for (final e in library ?? <Entry>[])
+        if (e.hash == entry.hash) Entry({'torrent': e.torrent, 'hash': e.hash, 'name': e.name, 'done': e.done, 'total': e.total}, match) else e,
+    ];
+    final now = library!.where((e) => e.hash == entry.hash).firstOrNull;
+    if (shown && now != null && now.item.key != selected!.key) unawaited(openEntry(now));
+    _saveSettings();
+  }
+
+  /// Says which title a torrent holds, or with null that it holds none.
+  void setTitle(Entry entry, Item? item) {
+    for (final key in [for (final t in _torrents.entries) if (t.value == entry.hash) t.key]) {
+      _torrents.remove(key);
+      _magnets.remove(key);
+      _picks.remove(key);
+    }
+    _setMatch(entry, {'item': item?.toJson()});
+  }
+
+  /// Titles by name, for `setTitle`.
+  Future<List<Item>> findTitles(String text) async {
+    final page = await backend.call('search', {'query': text, 'section': null, 'sort': 'popular', 'page': null, 'language': language}) as Json;
+    return [for (final found in page['items'] as List) Item(found as Json)];
+  }
+
+  /// The library's entry that the side panel shows.
+  Entry? get selectedEntry => torrent == null || selected == null ? null : library?.where((e) => e.torrent == torrent).firstOrNull;
+
+  /// Shows a torrent in the side panel, under its title if that is known.
+  Future<void> openEntry(Entry entry) async {
+    final item = entry.item;
+    if (item.known && _torrents[item.key] != entry.hash) {
+      // The title now stands for this torrent, not one chosen for it before.
+      if (!(_magnets[item.key]?.contains('btih:${entry.hash}') ?? false)) {
+        _magnets.remove(item.key);
+        final match = _matches[entry.hash];
+        match?['season'] == null
+            ? _picks.remove(item.key)
+            : _picks[item.key] = {'file': null, 'season': match!['season'], 'episode': match['episode'] ?? 1};
+      }
+      _torrents[item.key] = entry.hash;
+      unawaited(_saveSettings());
+    }
+    if (selected?.key == item.key && torrent == entry.torrent) return;
+    selected = null;
+    await select(item, known: entry.torrent);
+  }
+
+  // Database key
+
+  /// Hands the key to the core, which keeps it if the database accepts it. Throws if not.
+  Future<void> saveKey(String key) async {
+    await backend.call('save_key', {'key': key});
+    hasKey = true;
+    tree = null;
+    _asked.clear();
+    notifyListeners();
+    unawaited(_matchAll());
+    if (view == Screen.titles) unawaited(search());
+  }
+
+  // Settings
   // Settings
 
   Future<void> _loadSettings() async {
@@ -434,6 +542,7 @@ class AppModel extends ChangeNotifier {
       _magnets.addAll((saved?['magnets'] as Map? ?? {}).cast<String, String>());
       _torrents.addAll((saved?['torrents'] as Map? ?? {}).cast<String, String>());
       _picks.addAll((saved?['picks'] as Map? ?? {}).cast<String, Json>());
+      _matches.addAll((saved?['library'] as Map? ?? {}).cast<String, Json>());
       later = [for (final r in saved?['later'] as List? ?? []) Item(r as Json)];
     } catch (error) {
       status = 'Settings could not be read: $error';
@@ -451,6 +560,7 @@ class AppModel extends ChangeNotifier {
           'magnets': _magnets,
           'torrents': _torrents,
           'picks': _picks,
+          'library': _matches,
           'later': [for (final r in later) r.toJson()],
         },
       });
@@ -470,14 +580,19 @@ class AppModel extends ChangeNotifier {
     _saveSettings();
   }
 
+  /// The library's titles that have no torrent there.
+  List<Item> get kept => [for (final item in later) if (!hasTorrent(item.key)) item];
+
   bool isLater(String key) => later.any((r) => r.key == key);
+
+  bool hasTorrent(String key) => library?.any((e) => e.item.key == key) ?? false;
 
   void toggleLater(Item item) {
     later = isLater(item.key) ? [for (final r in later) if (r.key != item.key) r] : [item, ...later];
     _saveSettings();
   }
 
-  /// Starred titles take the newer numbers a search brings.
+  /// The library's titles take the newer numbers a search brings.
   void _refreshLater(List<Item> found) {
     final fresh = {for (final r in found) r.key: r};
     if (!later.any((r) => fresh.containsKey(r.key))) return;
@@ -486,10 +601,10 @@ class AppModel extends ChangeNotifier {
   }
 
   Future<List<Section>> loadTree() async =>
-      tree ??= [for (final s in await _askCatalog('sections', {}) as List) Section(s as Json)];
+      tree ??= [for (final s in await backend.call('sections', {'language': language}) as List) Section(s as Json)];
 
   void saveSections(Set<String> chosen) {
-    // Kept in the order of the catalog's list.
+    // Kept in the order of the database's list.
     sections = [for (final s in tree ?? <Section>[]) if (chosen.contains(s.id)) s];
     _saveSettings();
     if (section != null && !chosen.contains(section!.id)) chooseSection(null);
@@ -499,7 +614,7 @@ class AppModel extends ChangeNotifier {
 
   void runSearch(String text) {
     query = text.trim();
-    showDownloads = showLater = showAddons = false;
+    view = _behind = Screen.titles;
     if (query.isNotEmpty) {
       recent = [query, ...recent.where((q) => q.toLowerCase() != query.toLowerCase())].take(_recentLimit).toList();
       _saveSettings();
@@ -509,7 +624,7 @@ class AppModel extends ChangeNotifier {
 
   void chooseSection(Section? chosen) {
     section = chosen;
-    showDownloads = showLater = showAddons = false;
+    view = _behind = Screen.titles;
     search();
   }
 
@@ -535,14 +650,15 @@ class AppModel extends ChangeNotifier {
     status = 'Loading…';
     notifyListeners();
     try {
-      final page = await _askCatalog('search', {
+      final page = await backend.call('search', {
         'query': query,
         'section': section?.id,
         'sort': sort,
         'page': append ? nextPage : null,
+        'language': language,
       }) as Json;
       if (request != _search) return;
-      // The catalog's pages can overlap.
+      // The database's pages can overlap.
       final listed = {for (final r in results) r.key};
       results = [...results, for (final found in page['items'] as List) if (listed.add(Item(found as Json).key)) Item(found)];
       nextPage = page['next'] as int?;
@@ -558,8 +674,8 @@ class AppModel extends ChangeNotifier {
 
   // Side panel
 
-  /// The player is on the selected title.
-  bool get selectedIsPlaying => selected != null && player.now?.key == selected!.key;
+  /// The player is on the selected title's torrent.
+  bool get selectedIsPlaying => selected != null && torrent != null && player.now?.torrent == torrent;
 
   String get playbackLine {
     var label = '';
@@ -580,23 +696,25 @@ class AppModel extends ChangeNotifier {
     return supply.isEmpty ? 'Buffering…' : 'Buffering… $supply';
   }
 
-  Future<void> select(Item item) async {
+  /// `known` is the title's torrent, where that is known already.
+  Future<void> select(Item item, {int? known}) async {
     if (selected?.key == item.key) return;
     selected = item;
     info = null;
     files = null;
-    torrent = null;
+    torrent = known;
     note = message = '';
     _selectedTransfer = null;
     busy = false;
     _listing++;
     offers = null;
     offersFailed = false;
-    offersNote = 'Looking for magnets…';
+    offersNote = item.known ? 'Looking for magnets…' : '';
     season = null;
     episode = 1;
     notifyListeners();
     unawaited(_findTorrent(item));
+    if (!item.known) return;
     if (hasKey == false) {
       note = _noKey;
       offersNote = '';
@@ -605,7 +723,7 @@ class AppModel extends ChangeNotifier {
     }
     try {
       // Read afresh each time a title is selected.
-      final loaded = Info(await _askCatalog('title', {'kind': item.kind, 'id': item.id}) as Json);
+      final loaded = Info(await backend.call('title', {'kind': item.kind, 'id': item.id, 'language': language}) as Json);
       _refreshLater([loaded.item]);
       if (selected?.key != item.key) return;
       info = loaded;
@@ -627,12 +745,17 @@ class AppModel extends ChangeNotifier {
   /// An earlier run may already have this title's torrent.
   Future<void> _findTorrent(Item item) async {
     final hash = _torrents[item.key];
-    if (hash == null) return;
+    var found = torrent;
+    if (found == null && hash == null) return;
     try {
-      final found = await backend.call('lookup', {'hash': hash}) as int?;
+      found ??= await backend.call('lookup', {'hash': hash}) as int?;
       if (found == null || selected?.key != item.key) return;
       torrent = found;
       await tick();
+      final listed = Files(await backend.call('files', {'torrent': found}) as Json);
+      if (selected?.key != item.key || torrent != found) return;
+      files = listed;
+      notifyListeners();
     } catch (_) {
       // Opening the title will find it again.
     }
@@ -677,7 +800,7 @@ class AppModel extends ChangeNotifier {
     if (asked.isEmpty) {
       offersNote = 'No addon that finds magnets is on.';
     } else if (loaded.imdb == null) {
-      offersNote = 'The catalog has no IMDb id for this title, so no magnets can be listed.';
+      offersNote = 'TMDB has no IMDb id for this title, so no magnets can be listed.';
     } else if (series && season == null) {
       offersNote = 'No episodes are listed for this series.';
     } else {
@@ -748,7 +871,7 @@ class AppModel extends ChangeNotifier {
     _saveSettings();
   }
 
-  // Torrents of no title
+  // Adding torrents
 
   /// Opens a magnet link. Returns what went wrong, or null.
   Future<String?> addMagnet(String link) => _open('add_magnet', {'magnet': link.trim()});
@@ -762,6 +885,9 @@ class AppModel extends ChangeNotifier {
       final found = Files(await backend.call(command, args) as Json);
       opened = found;
       torrentNote = '';
+      await refreshLibrary();
+      final entry = library?.where((e) => e.torrent == found.torrent).firstOrNull;
+      if (view == Screen.library && entry != null) await openEntry(entry);
       notifyListeners();
       if (found.files.isEmpty) return 'There are no videos in this torrent.';
       if (found.files.length == 1) await playFile(found.torrent, found.files.single);
@@ -774,7 +900,6 @@ class AppModel extends ChangeNotifier {
 
   /// Opens what the app was started with.
   Future<void> openAtStart(String source) async {
-    showDownloads = true;
     torrentNote = 'Opening the torrent…';
     notifyListeners();
     final problem = source.startsWith('magnet:') ? await addMagnet(source) : await addFile(source);
@@ -803,8 +928,9 @@ class AppModel extends ChangeNotifier {
           : backend.call('add_magnet', {'magnet': link})) as Json);
       // The link may have been changed while it was being fetched.
       if (_magnets[item.key] != link) return null;
-      if (_torrents[item.key] != opened.hash) {
+      if (item.known && _torrents[item.key] != opened.hash) {
         _torrents[item.key] = opened.hash;
+        _matches[opened.hash] = {'item': item.toJson()};
         await _saveSettings();
       }
       if (selected?.key != item.key) return null;
@@ -887,19 +1013,22 @@ class AppModel extends ChangeNotifier {
     files = null;
     _selectedTransfer = null;
     message = '';
+    // Without its torrent there is nothing to say about a video of no known title.
+    if (selected?.known == false) selected = null;
     notifyListeners();
   }
 
   // Playback
 
   /// Resumes if paused; otherwise starts the title, taking the video its magnet was chosen for,
-  /// or else its torrent's largest.
+  /// or else a series' first and any other torrent's largest.
   Future<void> play() async {
     if (selectedIsPlaying) return player.setPaused(false);
     final opened = await _openTorrent();
     if (opened == null || opened.files.isEmpty) return;
     final wanted = _picks[selected?.key]?['file'];
-    final video = opened.files.where((f) => f.index == wanted).firstOrNull ?? opened.files.reduce((a, b) => b.size > a.size ? b : a);
+    final video = opened.files.where((f) => f.index == wanted).firstOrNull ??
+        opened.files.reduce((a, b) => (selected?.kind == 'tv' ? b.name.compareTo(a.name) < 0 : b.size > a.size) ? b : a);
     await playFile(opened.torrent, video, item: selected);
   }
 
@@ -910,7 +1039,7 @@ class AppModel extends ChangeNotifier {
     notifyListeners();
     try {
       final url = await backend.call('stream_url', {'torrent': torrent, 'file': file.index}) as String;
-      await player.play(NowPlaying(key: item?.key, torrent: torrent, file: file.index, title: item?.title ?? file.name), url);
+      await player.play(NowPlaying(torrent: torrent, file: file.index, title: item?.title ?? file.name), url);
       say('');
     } catch (error) {
       say('$error');
@@ -930,6 +1059,7 @@ class AppModel extends ChangeNotifier {
 
   /// Follows the downloads behind the video and the selected title.
   Future<void> tick() async {
+    unawaited(refreshLibrary());
     final item = selected;
     final playing = player.now?.torrent;
     final shown = torrent;
@@ -946,21 +1076,13 @@ class AppModel extends ChangeNotifier {
 
   // Views
 
-  void toggleDownloads() {
-    showDownloads = !onTorrents;
-    showLater = showAddons = false;
-    notifyListeners();
-  }
-
-  void toggleWatchLater() {
-    showLater = !showLater;
-    showDownloads = showAddons = false;
-    notifyListeners();
-  }
-
-  void toggleAddons() {
-    showAddons = !showAddons;
+  void show(Screen wanted) {
+    if (wanted == Screen.library || wanted == Screen.titles) _behind = wanted;
+    view = wanted;
     addonsNote = '';
     notifyListeners();
   }
+
+  /// Opens a view, or returns from it.
+  void toggle(Screen wanted) => show(view == wanted ? _behind : wanted);
 }
