@@ -1,5 +1,5 @@
-//! A short record of what was asked of the torrents and how they answered, for finding out why one
-//! did not run. Arguments are never written: they can hold keys and magnet links.
+//! A short record of what was asked of the torrents and addons and how they answered, for finding
+//! out why one did not run. Arguments are never written: they can hold keys and magnet links.
 
 use std::{
     collections::HashMap,
@@ -65,7 +65,7 @@ impl Journal {
                     ));
                 }
             }
-            ("add_magnet" | "files", Ok(release)) => self.write(&format!("{command} gave torrent {}", release["torrent"])),
+            ("add_magnet" | "add_file" | "files", Ok(release)) => self.write(&format!("{command} gave torrent {}", release["torrent"])),
             ("download" | "stream_url" | "set_paused" | "remove", Ok(_)) => {
                 if command == "remove" {
                     if let (Some(torrent), Ok(mut seen)) = (torrent, self.seen.lock()) {

@@ -29,11 +29,11 @@ class CoreBackend implements Backend {
   final String _base;
   final _client = http.Client();
 
-  static CoreBackend start({required String dataDir, required String settingsPath}) {
+  static CoreBackend start({required String dataDir, required String settingsPath, required String addonsDir}) {
     final library = DynamicLibrary.open(p.join(p.dirname(Platform.resolvedExecutable), 'volna_core.dll'));
     final start = library.lookupFunction<_Start, _Start>('volna_start');
     final free = library.lookupFunction<_FreeNative, _Free>('volna_free');
-    final options = jsonEncode({'data_dir': dataDir, 'settings_path': settingsPath}).toNativeUtf8();
+    final options = jsonEncode({'data_dir': dataDir, 'settings_path': settingsPath, 'addons_dir': addonsDir}).toNativeUtf8();
     final answer = start(options);
     calloc.free(options);
     final decoded = jsonDecode(answer.toDartString()) as Map<String, dynamic>;

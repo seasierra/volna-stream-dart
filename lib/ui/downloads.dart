@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 
 import '../model.dart';
@@ -15,6 +16,7 @@ class Downloads extends StatefulWidget {
 }
 
 class _DownloadsState extends State<Downloads> {
+  bool _opening = false;
   List<Json>? _items;
   String _folder = '';
   String _error = '';
@@ -46,6 +48,24 @@ class _DownloadsState extends State<Downloads> {
     }
   }
 
+  Future<void> _openFile() async {
+    String problem;
+    try {
+      final file = await openFile(acceptedTypeGroups: const [XTypeGroup(label: 'Torrent files', extensions: ['torrent'])]);
+      if (file == null || !mounted) return;
+      setState(() => _opening = true);
+      problem = await widget.model.addFile(file.path) ?? '';
+    } catch (error) {
+      problem = '$error';
+    }
+    if (!mounted) return;
+    setState(() {
+      _opening = false;
+      _error = problem;
+    });
+    await _refresh();
+  }
+
   Future<void> _act(String command, Map<String, Object?> args) async {
     try {
       await widget.model.backend.call(command, args);
@@ -66,11 +86,11 @@ class _DownloadsState extends State<Downloads> {
       Row(children: [
         Expanded(
           child: Wrap(crossAxisAlignment: WrapCrossAlignment.center, spacing: 10, children: [
-            const Text('Downloads', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700)),
-            if (items != null) Text(items.length == 1 ? '1 torrent' : '${items.length} torrents', style: const TextStyle(color: muted)),
+            const Text('Torrents', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700)),
+            if (items != null) Text('${items.length}', style: const TextStyle(color: muted)),
           ]),
         ),
-        OutlinedButton(onPressed: widget.model.toggleDownloads, child: const Text('Back to titles')),
+        if (widget.model.catalog != null) OutlinedButton(onPressed: widget.model.toggleDownloads, child: const Text('Back to titles')),
       ]),
       const SizedBox(height: 14),
       MagnetField((link) async {
@@ -78,9 +98,19 @@ class _DownloadsState extends State<Downloads> {
         if (mounted) await _refresh();
         return problem;
       }),
+      const SizedBox(height: 8),
+      Align(
+        alignment: Alignment.centerLeft,
+        child: OutlinedButton.icon(
+          onPressed: _opening ? null : _openFile,
+          icon: const Icon(Icons.folder_open_rounded, size: 20),
+          label: Text(_opening ? 'Opening…' : 'Open torrent file'),
+        ),
+      ),
       const SizedBox(height: 14),
-      if (_error.isNotEmpty) SelectableText(_error, style: const TextStyle(color: muted)),
-      if (items != null && items.isEmpty) const Text('Nothing downloaded yet.', style: TextStyle(color: muted)),
+      for (final text in [_error, widget.model.torrentNote])
+        if (text.isNotEmpty) Padding(padding: const EdgeInsets.only(bottom: 14), child: SelectableText(text, style: const TextStyle(color: muted))),
+      if (items != null && items.isEmpty) const Text('Paste a magnet link or open a torrent file to play it.', style: TextStyle(color: muted)),
       for (final item in items ?? const <Json>[])
         DownloadCard(widget.model, item, _act, key: ValueKey(item['torrent'])),
       if (_folder.isNotEmpty)
@@ -101,6 +131,17 @@ class DownloadCard extends StatefulWidget {
 
 class _DownloadCardState extends State<DownloadCard> {
   Files? _files;
+
+  /// A torrent just opened shows its videos, unless its only one is already playing.
+  void _showOpened() {
+    final opened = widget.model.opened;
+    if (opened?.torrent == _torrent && opened != _shown) {
+      _shown = opened;
+      if (opened!.files.length > 1) _files = opened;
+    }
+  }
+
+  Files? _shown;
   String _error = '';
 
   int get _torrent => widget.item['torrent'] as int;
@@ -117,6 +158,7 @@ class _DownloadCardState extends State<DownloadCard> {
 
   @override
   Widget build(BuildContext context) {
+    _showOpened();
     final item = widget.item;
     final state = item['state'] as String;
     final done = item['done'] as int, total = item['total'] as int;

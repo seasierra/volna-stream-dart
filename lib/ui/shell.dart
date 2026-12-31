@@ -3,6 +3,7 @@ import 'package:media_kit_video/media_kit_video.dart';
 
 import '../model.dart';
 import '../theme.dart';
+import 'addons.dart';
 import 'details.dart';
 import 'downloads.dart';
 import 'header.dart';
@@ -21,15 +22,21 @@ class Shell extends StatelessWidget {
       builder: (context, _) {
         final playing = model.player.now;
         final video = model.player.video;
-        final inPanel = !model.showDownloads && model.selectedIsPlaying;
+        // The torrents and the selected title show the video themselves.
+        final shown = model.onTorrents || (!model.showAddons && model.selectedIsPlaying);
         return Scaffold(
           body: Column(children: [
             Header(model),
             Expanded(
               child: Stack(children: [
                 Positioned.fill(
-                  child: model.showDownloads
-                      ? Downloads(model)
+                  child: model.showAddons
+                      ? AddonsView(model)
+                      : model.onTorrents
+                      ? Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                          Expanded(flex: 2, child: Downloads(model)),
+                          if (playing != null && video != null) Expanded(flex: 3, child: _Stage(model, playing.title, video)),
+                        ])
                       : Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                           Sidebar(model),
                           Expanded(child: Results(model)),
@@ -39,13 +46,44 @@ class Shell extends StatelessWidget {
                           ),
                         ]),
                 ),
-                if (playing != null && video != null && !inPanel)
+                if (playing != null && video != null && !shown)
                   Positioned(right: 16, bottom: 16, width: 320, child: _Mini(model, playing.title, video)),
               ]),
             ),
           ]),
         );
       },
+    );
+  }
+}
+
+/// The video beside the list of torrents.
+class _Stage extends StatelessWidget {
+  const _Stage(this.model, this.title, this.video);
+  final AppModel model;
+  final String title;
+  final VideoController video;
+
+  @override
+  Widget build(BuildContext context) {
+    final line = [model.player.error ?? '', model.playingTransfer?.line ?? ''].where((s) => s.isNotEmpty).join(' · ');
+    return ColoredBox(
+      color: side,
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Expanded(child: ColoredBox(color: Colors.black, child: VideoView(model, video))),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
+          child: Row(children: [
+            Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w600)),
+                if (line.isNotEmpty) Text(line, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(color: muted)),
+              ]),
+            ),
+            IconButton(tooltip: 'Close video', onPressed: model.player.stop, icon: const Icon(Icons.close_rounded)),
+          ]),
+        ),
+      ]),
     );
   }
 }

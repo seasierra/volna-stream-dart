@@ -1,13 +1,11 @@
-//! The app's backend: the movie database, magnet lists, the torrent session and saved settings.
+//! The app's backend: the torrent session, the addons and saved settings.
 //!
 //! The interface loads this as a library, calls `volna_start` once, and from then on
 //! talks to it over a loopback HTTP address that only it knows.
 
+mod addons;
 mod api;
-mod catalog;
 mod journal;
-mod magnets;
-mod secret;
 mod settings;
 mod swarm;
 mod torrent;
@@ -37,7 +35,7 @@ fn start(options: &CStr) -> Result<(Runtime, String)> {
 }
 
 /// Starts the backend, once per process; later calls return the same address.
-/// `options` is JSON: `{"data_dir": "...", "settings_path": "..."}`.
+/// `options` is JSON: `{"data_dir": "...", "settings_path": "...", "addons_dir": "..."}`.
 /// Returns JSON, `{"base": "http://..."}` or `{"error": "..."}`, to be released with `volna_free`.
 ///
 /// # Safety

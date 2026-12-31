@@ -1,0 +1,14 @@
+{
+  "id": "tmdb",
+  "name": "The Movie Database",
+  "version": "1.0.0",
+  "description": "Search and browse movies and series.",
+  "program": "volna-tmdb.exe",
+  "provides": ["catalog"],
+  "key": {
+    "name": "TMDB API key",
+    "help": "A free account at The Movie Database gives you a key. It is saved on this PC, encrypted by Windows for your user.",
+    "url": "https://www.themoviedb.org/settings/api"
+  },
+  "credit": "This product uses the TMDB API but is not endorsed or certified by TMDB."
+}

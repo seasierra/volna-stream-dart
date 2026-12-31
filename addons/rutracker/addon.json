@@ -1,0 +1,8 @@
+{
+  "id": "rutracker",
+  "name": "RuTracker",
+  "version": "1.0.0",
+  "description": "Lists RuTracker's torrents for a movie or an episode, as Torrentio knows them.",
+  "program": "volna-rutracker.exe",
+  "provides": ["magnets"]
+}

@@ -10,7 +10,7 @@ import 'player.dart';
 
 typedef Json = Map<String, dynamic>;
 
-/// A movie or a series, as the database lists it.
+/// A movie or a series, as the catalog lists it.
 class Item {
   Item(Json json)
       : kind = json['kind'] as String,
@@ -132,6 +132,32 @@ class Files {
   final List<VideoFile> files;
 }
 
+/// A program that adds a catalog of titles or a source of magnet links.
+class Addon {
+  Addon(Json json)
+      : id = json['id'] as String,
+        name = json['name'] as String,
+        version = json['version'] as String,
+        description = json['description'] as String,
+        provides = (json['provides'] as List).cast<String>(),
+        keyName = (json['key'] as Json?)?['name'] as String?,
+        keyHelp = (json['key'] as Json?)?['help'] as String? ?? '',
+        keyUrl = (json['key'] as Json?)?['url'] as String?,
+        credit = json['credit'] as String?,
+        enabled = json['enabled'] as bool,
+        problem = json['problem'] as String?;
+  final String id, name, version, description, keyHelp;
+  final List<String> provides;
+
+  /// What to call the key it needs, if it needs one, and where to get it.
+  final String? keyName, keyUrl;
+  final String? credit;
+  final bool enabled;
+
+  /// Why it cannot be used.
+  final String? problem;
+}
+
 /// How a torrent's download is going.
 class Transfer {
   Transfer(this.torrent, Json json)
@@ -211,7 +237,6 @@ class AppModel extends ChangeNotifier {
   }
 
   static const _recentLimit = 12;
-  static const _noKey = 'Add your TMDB API key to search movies and series.';
 
   final Backend backend;
   final PlayerModel player;
@@ -219,7 +244,17 @@ class AppModel extends ChangeNotifier {
   /// The language titles and descriptions are asked for in.
   final String language;
 
-  /// Whether a database key is saved; null until the core has said.
+  /// What is installed, turned on or not.
+  List<Addon> addons = [];
+  String addonsNote = '';
+
+  /// Where titles come from. Without one the app only opens torrent files and magnet links.
+  Addon? get catalog => addons.where((a) => a.enabled && a.provides.contains('catalog')).firstOrNull;
+
+  /// Who is asked for a title's magnet links.
+  List<Addon> get finders => [for (final a in addons) if (a.enabled && a.provides.contains('magnets')) a];
+
+  /// Whether the catalog has the key it needs; null until it has said.
   bool? hasKey;
 
   List<String> recent = [];
@@ -268,6 +303,14 @@ class AppModel extends ChangeNotifier {
 
   bool showDownloads = false;
   bool showLater = false;
+  bool showAddons = false;
+
+  /// The torrents are on screen, as they always are when there are no titles to show.
+  bool get onTorrents => !showAddons && (showDownloads || catalog == null);
+
+  /// The torrent last opened from a file or a link, and how that or playing from the list went.
+  Files? opened;
+  String torrentNote = '';
 
   /// Titles starred to watch later, newest first, as they looked when last seen.
   List<Item> later = [];
@@ -278,18 +321,8 @@ class AppModel extends ChangeNotifier {
 
   Future<void> start() async {
     await _loadSettings();
-    try {
-      hasKey = await backend.call('has_key') as bool;
-    } catch (error) {
-      status = 'The saved key could not be read: $error';
-    }
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) => tick());
-    if (hasKey == false) {
-      status = _noKey;
-      notifyListeners();
-    } else if (hasKey == true) {
-      await search();
-    }
+    await _loadAddons();
   }
 
   @override
@@ -297,6 +330,98 @@ class AppModel extends ChangeNotifier {
     _ticker?.cancel();
     player.removeListener(notifyListeners);
     super.dispose();
+  }
+
+  // Addons
+
+  Future<dynamic> _ask(Addon addon, String method, [Map<String, Object?> args = const {}]) =>
+      backend.call('ask_addon', {'addon': addon.id, 'method': method, 'args': args});
+
+  /// Asks the catalog; there is one wherever titles are shown.
+  Future<dynamic> _askCatalog(String method, Map<String, Object?> args) async {
+    final from = catalog;
+    if (from == null) throw BackendError('No catalog addon is on.');
+    return _ask(from, method, {...args, 'language': language});
+  }
+
+  String get _noKey => 'Add your ${catalog?.keyName} to search movies and series.';
+
+  /// Reads what is installed. The titles are listed afresh if the catalog is another one, or `changed`.
+  Future<void> _loadAddons({String? changed}) async {
+    final before = catalog?.id;
+    try {
+      addons = [for (final a in await backend.call('addons') as List) Addon(a as Json)];
+    } catch (error) {
+      addonsNote = 'The addons could not be listed: $error';
+    }
+    if (catalog?.id != before || (changed != null && changed == before)) {
+      await _openCatalog();
+    } else {
+      notifyListeners();
+      // The magnets come from other addons now.
+      if (info != null) unawaited(findOffers());
+    }
+  }
+
+  Future<void> _openCatalog() async {
+    _search++;
+    _listing++;
+    selected = null;
+    info = null;
+    section = null;
+    tree = null;
+    results = [];
+    nextPage = null;
+    loading = false;
+    hasKey = null;
+    status = '';
+    notifyListeners();
+    final from = catalog;
+    if (from == null) return;
+    try {
+      final keyed = from.keyName == null || await _ask(from, 'has_key') as bool;
+      if (catalog?.id != from.id) return;
+      hasKey = keyed;
+    } catch (error) {
+      if (catalog?.id != from.id) return;
+      status = 'The saved key could not be read: $error';
+      notifyListeners();
+      return;
+    }
+    await search();
+  }
+
+  /// Installs the addon in a folder, or a new copy of one.
+  Future<void> installAddon(String folder) => _changeAddon('install_addon', {'path': folder});
+
+  Future<void> enableAddon(Addon addon, bool enabled) => _changeAddon('enable_addon', {'addon': addon.id, 'enabled': enabled});
+
+  /// Removes an addon and what it saved.
+  Future<void> removeAddon(Addon addon) => _changeAddon('remove_addon', {'addon': addon.id});
+
+  Future<void> _changeAddon(String command, Map<String, Object?> args) async {
+    addonsNote = '';
+    String? changed;
+    try {
+      final answer = await backend.call(command, args);
+      if (command == 'install_addon') changed = answer as String;
+    } catch (error) {
+      addonsNote = '$error';
+    }
+    await _loadAddons(changed: changed);
+  }
+
+  /// Hands a key to an addon, which keeps it if it works. Throws if not.
+  Future<void> saveKey(Addon addon, String key) async {
+    await _ask(addon, 'save_key', {'key': key});
+    if (catalog?.id == addon.id) {
+      hasKey = true;
+      tree = null;
+      notifyListeners();
+      unawaited(search());
+    } else if (info != null) {
+      unawaited(findOffers());
+    }
   }
 
   // Settings
@@ -361,31 +486,20 @@ class AppModel extends ChangeNotifier {
   }
 
   Future<List<Section>> loadTree() async =>
-      tree ??= [for (final s in await backend.call('sections', {'language': language}) as List) Section(s as Json)];
+      tree ??= [for (final s in await _askCatalog('sections', {}) as List) Section(s as Json)];
 
   void saveSections(Set<String> chosen) {
-    // Kept in the order of the database's list.
+    // Kept in the order of the catalog's list.
     sections = [for (final s in tree ?? <Section>[]) if (chosen.contains(s.id)) s];
     _saveSettings();
     if (section != null && !chosen.contains(section!.id)) chooseSection(null);
-  }
-
-  // Database key
-
-  /// Hands the key to the core, which keeps it if the database accepts it. Throws if not.
-  Future<void> saveKey(String key) async {
-    await backend.call('save_key', {'key': key});
-    hasKey = true;
-    tree = null;
-    notifyListeners();
-    unawaited(search());
   }
 
   // Search
 
   void runSearch(String text) {
     query = text.trim();
-    showDownloads = showLater = false;
+    showDownloads = showLater = showAddons = false;
     if (query.isNotEmpty) {
       recent = [query, ...recent.where((q) => q.toLowerCase() != query.toLowerCase())].take(_recentLimit).toList();
       _saveSettings();
@@ -395,7 +509,7 @@ class AppModel extends ChangeNotifier {
 
   void chooseSection(Section? chosen) {
     section = chosen;
-    showDownloads = showLater = false;
+    showDownloads = showLater = showAddons = false;
     search();
   }
 
@@ -421,15 +535,14 @@ class AppModel extends ChangeNotifier {
     status = 'Loading…';
     notifyListeners();
     try {
-      final page = await backend.call('search', {
+      final page = await _askCatalog('search', {
         'query': query,
         'section': section?.id,
         'sort': sort,
         'page': append ? nextPage : null,
-        'language': language,
       }) as Json;
       if (request != _search) return;
-      // The database's pages can overlap.
+      // The catalog's pages can overlap.
       final listed = {for (final r in results) r.key};
       results = [...results, for (final found in page['items'] as List) if (listed.add(Item(found as Json).key)) Item(found)];
       nextPage = page['next'] as int?;
@@ -492,7 +605,7 @@ class AppModel extends ChangeNotifier {
     }
     try {
       // Read afresh each time a title is selected.
-      final loaded = Info(await backend.call('title', {'kind': item.kind, 'id': item.id, 'language': language}) as Json);
+      final loaded = Info(await _askCatalog('title', {'kind': item.kind, 'id': item.id}) as Json);
       _refreshLater([loaded.item]);
       if (selected?.key != item.key) return;
       info = loaded;
@@ -560,27 +673,39 @@ class AppModel extends ChangeNotifier {
     final series = loaded.item.kind == 'tv';
     offers = null;
     offersFailed = false;
-    if (loaded.imdb == null) {
-      offersNote = 'TMDB has no IMDb id for this title, so no magnets can be listed.';
+    final asked = finders;
+    if (asked.isEmpty) {
+      offersNote = 'No addon that finds magnets is on.';
+    } else if (loaded.imdb == null) {
+      offersNote = 'The catalog has no IMDb id for this title, so no magnets can be listed.';
     } else if (series && season == null) {
       offersNote = 'No episodes are listed for this series.';
     } else {
       offersNote = 'Looking for magnets…';
       notifyListeners();
-      try {
-        final listed = await backend.call('magnets', {
-          'imdb': loaded.imdb,
-          'season': series ? season : null,
-          'episode': series ? episode : null,
-        }) as List;
-        if (request != _listing) return;
-        offers = [for (final o in listed) Offer(o as Json)];
-        offersNote = offers!.isEmpty ? 'No magnets found.' : '';
-      } catch (error) {
-        if (request != _listing) return;
-        offersFailed = true;
-        offersNote = '$error';
+      final wanted = {'imdb': loaded.imdb, 'season': series ? season : null, 'episode': series ? episode : null};
+      final problems = <String>[];
+      final lists = await Future.wait([
+        for (final addon in asked)
+          () async {
+            try {
+              return [for (final o in await _ask(addon, 'magnets', wanted) as List) Offer(o as Json)];
+            } catch (error) {
+              problems.add(asked.length > 1 ? '${addon.name}: $error' : '$error');
+              return <Offer>[];
+            }
+          }(),
+      ]);
+      if (request != _listing) return;
+      offersFailed = problems.isNotEmpty;
+      if (problems.length < asked.length) {
+        final hashes = <String>{};
+        final found = [for (final list in lists) for (final o in list) if (hashes.add(o.hash)) o];
+        // One addon's list is in the order it chose.
+        if (asked.length > 1) found.sort((a, b) => (b.seeders ?? -1).compareTo(a.seeders ?? -1));
+        offers = found;
       }
+      offersNote = offersFailed ? problems.join('\n') : (offers!.isEmpty ? 'No magnets found.' : '');
     }
     notifyListeners();
   }
@@ -623,15 +748,39 @@ class AppModel extends ChangeNotifier {
     _saveSettings();
   }
 
-  /// Adds a magnet link that belongs to no title, for the Downloads view. Returns what went
-  /// wrong, or null.
-  Future<String?> addMagnet(String link) async {
+  // Torrents of no title
+
+  /// Opens a magnet link. Returns what went wrong, or null.
+  Future<String?> addMagnet(String link) => _open('add_magnet', {'magnet': link.trim()});
+
+  /// The same for a torrent file on this PC.
+  Future<String?> addFile(String path) => _open('add_file', {'path': path});
+
+  /// A torrent's only video plays at once; of several, the user picks from its list.
+  Future<String?> _open(String command, Map<String, Object?> args) async {
     try {
-      await backend.call('add_magnet', {'magnet': link.trim()});
+      final found = Files(await backend.call(command, args) as Json);
+      opened = found;
+      torrentNote = '';
+      notifyListeners();
+      if (found.files.isEmpty) return 'There are no videos in this torrent.';
+      if (found.files.length == 1) await playFile(found.torrent, found.files.single);
       return null;
     } catch (error) {
+      torrentNote = '';
       return '$error';
     }
+  }
+
+  /// Opens what the app was started with.
+  Future<void> openAtStart(String source) async {
+    showDownloads = true;
+    torrentNote = 'Opening the torrent…';
+    notifyListeners();
+    final problem = source.startsWith('magnet:') ? await addMagnet(source) : await addFile(source);
+    if (problem == null) return;
+    torrentNote = problem;
+    notifyListeners();
   }
 
   /// Fetches the file list once; null if that failed or the selection moved on.
@@ -755,16 +904,16 @@ class AppModel extends ChangeNotifier {
   }
 
   Future<void> playFile(int torrent, VideoFile file, {Item? item}) async {
+    void say(String text) => item == null ? torrentNote = text : message = text;
     busy = true;
-    message = 'Starting the player…';
+    say('Starting the player…');
     notifyListeners();
     try {
       final url = await backend.call('stream_url', {'torrent': torrent, 'file': file.index}) as String;
       await player.play(NowPlaying(key: item?.key, torrent: torrent, file: file.index, title: item?.title ?? file.name), url);
-      message = '';
+      say('');
     } catch (error) {
-      message = '$error';
-      status = '$error';
+      say('$error');
     }
     busy = false;
     notifyListeners();
@@ -798,14 +947,20 @@ class AppModel extends ChangeNotifier {
   // Views
 
   void toggleDownloads() {
-    showDownloads = !showDownloads;
-    showLater = false;
+    showDownloads = !onTorrents;
+    showLater = showAddons = false;
     notifyListeners();
   }
 
   void toggleWatchLater() {
     showLater = !showLater;
-    showDownloads = false;
+    showDownloads = showAddons = false;
+    notifyListeners();
+  }
+
+  void toggleAddons() {
+    showAddons = !showAddons;
+    addonsNote = '';
     notifyListeners();
   }
 }

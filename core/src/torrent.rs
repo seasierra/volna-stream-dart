@@ -30,6 +30,9 @@ use crate::swarm::{Goodbye, Swarm};
 /// How long to wait for someone to send what a magnet link only names.
 const PATIENCE: Duration = Duration::from_secs(90);
 
+/// Torrent files hold names and checksums, so even those of huge torrents stay well below this.
+const TORRENT_LIMIT: u64 = 64 * 1024 * 1024;
+
 const VIDEO: &[&str] = &["mp4", "mkv", "avi", "wmv", "mov", "m4v", "mpg", "mpeg", "ts", "m2ts", "webm", "flv", "vob"];
 
 #[derive(Serialize)]
@@ -142,10 +145,15 @@ impl Engine {
             .context("Nobody has sent the torrent's contents yet. Try again later.")?
     }
 
-    /// The same from a torrent file, for making test torrents.
-    #[cfg(test)]
+    /// The same from a torrent file on this PC.
+    pub async fn add_file(&self, path: &Folder) -> Result<Release> {
+        let size = tokio::fs::metadata(path).await.context("That file could not be read")?.len();
+        anyhow::ensure!(size <= TORRENT_LIMIT, "That file is too large to be a torrent file.");
+        self.add(tokio::fs::read(path).await.context("That file could not be read")?).await
+    }
+
     async fn add(&self, bytes: Vec<u8>) -> Result<Release> {
-        let hash = librqbit::torrent_from_bytes(&bytes).context("not a torrent file")?.info_hash.as_string();
+        let hash = librqbit::torrent_from_bytes(&bytes).context("That is not a torrent file")?.info_hash.as_string();
         self.insert(AddTorrent::from_bytes(bytes), &hash).await
     }
 
@@ -397,7 +405,10 @@ mod tests {
         let bytes = torrent.as_bytes().unwrap().to_vec();
 
         let engine = Engine::start(folder, root.join("session")).await.unwrap();
-        let release = engine.add(bytes).await.unwrap();
+        assert!(engine.add_file(&sound).await.is_err(), "not a torrent file");
+        let file = root.join("sample.torrent");
+        std::fs::write(&file, bytes).unwrap();
+        let release = engine.add_file(&file).await.unwrap();
         let url = engine.stream_url(release.torrent, 0).await.unwrap();
         let client = reqwest::Client::new();
         let whole = client.get(&url).send().await.unwrap().bytes().await.unwrap();

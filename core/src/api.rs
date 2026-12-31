@@ -14,38 +14,27 @@ use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, OnceCell};
 
-use crate::{catalog::Catalog, journal::Journal, magnets::Torrentio, secret, settings, torrent};
+use crate::{addons::Addons, journal::Journal, settings, torrent};
 
 #[derive(Deserialize)]
 pub struct Options {
     /// Where downloads and the torrent session are kept.
     pub data_dir: PathBuf,
     pub settings_path: PathBuf,
+    /// Where installed addons are.
+    pub addons_dir: PathBuf,
 }
 
 struct App {
     options: Options,
     engine: OnceCell<torrent::Engine>,
-    catalog: Catalog,
-    torrentio: Torrentio,
+    addons: Addons,
     /// Saves happen one at a time.
     saving: Mutex<()>,
     journal: Journal,
 }
 
 impl App {
-    fn key_file(&self) -> PathBuf {
-        self.options.data_dir.join("tmdb.dat")
-    }
-
-    fn key(&self) -> Result<String> {
-        let key = secret::load(&self.key_file())?;
-        if key.is_empty() {
-            bail!("Add your TMDB API key to search.");
-        }
-        Ok(key)
-    }
-
     async fn engine(&self) -> Result<&torrent::Engine> {
         let data = &self.options.data_dir;
         self.engine
@@ -58,38 +47,29 @@ fn args<T: DeserializeOwned>(value: Value) -> Result<T> {
     Ok(serde_json::from_value(value)?)
 }
 
+/// A question for an addon.
 #[derive(Deserialize)]
-struct Key {
-    key: String,
+struct Ask {
+    addon: String,
+    method: String,
+    #[serde(default)]
+    args: Value,
 }
 
 #[derive(Deserialize)]
-struct Language {
-    language: String,
+struct Addon {
+    addon: String,
 }
 
 #[derive(Deserialize)]
-struct Search {
-    query: String,
-    section: Option<String>,
-    sort: String,
-    page: Option<u64>,
-    language: String,
+struct Enable {
+    addon: String,
+    enabled: bool,
 }
 
 #[derive(Deserialize)]
-struct Wanting {
-    kind: String,
-    id: u64,
-    language: String,
-}
-
-#[derive(Deserialize)]
-struct Title {
-    imdb: String,
-    /// Both are given for a series.
-    season: Option<u64>,
-    episode: Option<u64>,
+struct Place {
+    path: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -139,31 +119,18 @@ struct Save {
 
 async fn run(app: &App, command: &str, body: Value) -> Result<Value> {
     Ok(match command {
-        "has_key" => json!(!secret::load(&app.key_file())?.is_empty()),
-        "save_key" => {
-            let key = args::<Key>(body)?.key.trim().to_owned();
-            if key.is_empty() {
-                bail!("The key is empty.");
-            }
-            // Only a key TMDB accepts is kept.
-            app.catalog.check(&key).await?;
-            let _one = app.saving.lock().await;
-            json!(secret::save(&app.key_file(), &key)?)
+        "addons" => json!(app.addons.list()),
+        "ask_addon" => {
+            let a: Ask = args(body)?;
+            app.addons.ask(&a.addon, &a.method, a.args).await?
         }
-        "sections" => json!(app.catalog.sections(&app.key()?, &args::<Language>(body)?.language).await?),
-        "search" => {
-            let a: Search = args(body)?;
-            let page = a.page.unwrap_or(1);
-            json!(app.catalog.search(&app.key()?, &a.query, a.section.as_deref(), &a.sort, page, &a.language).await?)
+        "install_addon" => json!(app.addons.install(&args::<Place>(body)?.path).await?),
+        "enable_addon" => {
+            let a: Enable = args(body)?;
+            json!(app.addons.enable(&a.addon, a.enabled).await?)
         }
-        "title" => {
-            let a: Wanting = args(body)?;
-            json!(app.catalog.title(&app.key()?, &a.kind, a.id, &a.language).await?)
-        }
-        "magnets" => {
-            let a: Title = args(body)?;
-            json!(app.torrentio.find(&a.imdb, a.season.zip(a.episode)).await?)
-        }
+        "remove_addon" => json!(app.addons.remove(&args::<Addon>(body)?.addon).await?),
+        "add_file" => json!(app.engine().await?.add_file(&args::<Place>(body)?.path).await?),
         "add_magnet" => json!(app.engine().await?.add_magnet(&args::<Magnet>(body)?.magnet).await?),
         "stream_url" => {
             let a: File = args(body)?;
@@ -204,8 +171,13 @@ async fn handle(
         return StatusCode::NOT_FOUND.into_response();
     }
     let torrent = body.get("torrent").and_then(Value::as_u64);
+    // An addon's failure is noted as its own.
+    let named = match (command.as_str(), body["addon"].as_str(), body["method"].as_str()) {
+        ("ask_addon", Some(addon), Some(method)) => format!("addon {addon:?} {method:?}"),
+        _ => command.clone(),
+    };
     let outcome = run(&app, &command, body).await;
-    app.journal.note(&command, torrent, &outcome);
+    app.journal.note(&named, torrent, &outcome);
     match outcome {
         Ok(value) => Json(value).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")).into_response(),
@@ -215,7 +187,8 @@ async fn handle(
 /// Serves the commands on a loopback port and returns the base address.
 pub async fn serve(options: Options) -> Result<String> {
     let journal = Journal::open(options.data_dir.join("torrents.log"));
-    let app = Arc::new(App { options, engine: OnceCell::new(), catalog: Catalog::default(), torrentio: Torrentio::default(), saving: Mutex::new(()), journal });
+    let addons = Addons::new(options.addons_dir.clone(), options.data_dir.join("addon-data"));
+    let app = Arc::new(App { options, engine: OnceCell::new(), addons, saving: Mutex::new(()), journal });
     let token = crate::token()?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}/{token}", listener.local_addr()?);
@@ -243,9 +216,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn answers_commands_on_its_secret_address() {
         let root = std::env::temp_dir().join(format!("volna-core-test-api-{}", std::process::id()));
-        let base = serve(Options { data_dir: root.join("data"), settings_path: root.join("settings.json") })
-            .await
-            .unwrap();
+        let options = Options { data_dir: root.join("data"), settings_path: root.join("settings.json"), addons_dir: root.join("addons") };
+        let base = serve(options).await.unwrap();
         let client = reqwest::Client::new();
         let call = |url: String, body: Value| {
             let request = client.post(url).header("content-type", "application/json").body(body.to_string());
@@ -260,10 +232,13 @@ mod tests {
         assert_eq!(call(format!("{base}/load_settings"), json!({})).await, (200, saved.to_string()));
         let (status, text) = call(format!("{base}/downloads"), json!({})).await;
         assert_eq!(status, 200, "{text}");
+        assert_eq!(call(format!("{base}/addons"), json!({})).await, (200, "[]".into()), "the core works without addons");
+        assert_eq!(call(format!("{base}/ask_addon"), json!({ "addon": "none", "method": "search" })).await.0, 500);
         assert_eq!(call(format!("{base}/nothing"), json!({})).await.0, 500);
         let wrong = format!("{}/0000/downloads", base.rsplit_once('/').unwrap().0);
         assert_eq!(call(wrong, json!({})).await.0, 404);
         let log = std::fs::read_to_string(root.join("data").join("torrents.log")).unwrap();
+        assert!(log.contains("addon \"none\" \"search\" failed"), "{log}");
         assert!(log.contains("nothing failed: unknown command nothing"), "{log}");
         let _ = std::fs::remove_dir_all(root);
     }

@@ -164,7 +164,7 @@ mod tests {
             let found = source.find(imdb, episode).await.unwrap();
             assert!(!found.is_empty(), "{imdb}");
             for offer in &found {
-                librqbit::Magnet::parse(&offer.magnet).unwrap();
+                assert!(offer.magnet.starts_with(&format!("magnet:?xt=urn:btih:{}&", offer.hash)), "{}", offer.magnet);
             }
             println!("{imdb}: {} torrents, first: {:?}", found.len(), found[0]);
         }
