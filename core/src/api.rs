@@ -92,13 +92,17 @@ struct Identify {
     language: String,
 }
 
-/// A question for an addon.
+/// Asks one addon about a title.
 #[derive(Deserialize)]
 struct Ask {
     addon: String,
-    method: String,
-    #[serde(default)]
-    args: Value,
+    title: Value,
+}
+
+/// A path on this device or an address.
+#[derive(Deserialize)]
+struct Source {
+    source: String,
 }
 
 #[derive(Deserialize)]
@@ -191,16 +195,17 @@ async fn run(app: &App, command: &str, body: Value) -> Result<Value> {
             json!(app.catalog.identify(&app.key()?, &names, &a.language).await?)
         }
         "addons" => json!(app.addons.list()),
-        "ask_addon" => {
+        "magnets" => {
             let a: Ask = args(body)?;
-            app.addons.ask(&a.addon, &a.method, a.args).await?
+            json!(app.addons.magnets(&a.addon, a.title).await?)
         }
-        "install_addon" => json!(app.addons.install(&args::<Place>(body)?.path).await?),
+        "read_addon" => json!(app.addons.read(&args::<Source>(body)?.source).await?),
+        "install_addon" => json!(app.addons.install(&args::<Addon>(body)?.addon)?),
         "enable_addon" => {
             let a: Enable = args(body)?;
-            json!(app.addons.enable(&a.addon, a.enabled).await?)
+            json!(app.addons.enable(&a.addon, a.enabled)?)
         }
-        "remove_addon" => json!(app.addons.remove(&args::<Addon>(body)?.addon).await?),
+        "remove_addon" => json!(app.addons.remove(&args::<Addon>(body)?.addon)?),
         "add_file" => json!(app.engine().await?.add_file(&args::<Place>(body)?.path).await?),
         "add_magnet" => json!(app.engine().await?.add_magnet(&args::<Magnet>(body)?.magnet).await?),
         "stream_url" => {
@@ -243,8 +248,8 @@ async fn handle(
     }
     let torrent = body.get("torrent").and_then(Value::as_u64);
     // An addon's failure is noted as its own.
-    let named = match (command.as_str(), body["addon"].as_str(), body["method"].as_str()) {
-        ("ask_addon", Some(addon), Some(method)) => format!("addon {addon:?} {method:?}"),
+    let named = match (command.as_str(), body["addon"].as_str()) {
+        ("magnets", Some(addon)) => format!("addon {addon:?}"),
         _ => command.clone(),
     };
     let outcome = run(&app, &command, body).await;
@@ -258,7 +263,7 @@ async fn handle(
 /// Serves the commands on a loopback port and returns the base address.
 pub async fn serve(options: Options) -> Result<String> {
     let journal = Journal::open(options.data_dir.join("torrents.log"));
-    let addons = Addons::new(options.addons_dir.clone(), options.data_dir.join("addon-data"));
+    let addons = Addons::new(options.addons_dir.clone(), Journal::open(options.data_dir.join("addons.log")));
     let app = Arc::new(App { options, engine: OnceCell::new(), catalog: Catalog::default(), addons, saving: Mutex::new(()), journal });
     let token = crate::token()?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -304,12 +309,12 @@ mod tests {
         let (status, text) = call(format!("{base}/downloads"), json!({})).await;
         assert_eq!(status, 200, "{text}");
         assert_eq!(call(format!("{base}/addons"), json!({})).await, (200, "[]".into()), "the core works without addons");
-        assert_eq!(call(format!("{base}/ask_addon"), json!({ "addon": "none", "method": "search" })).await.0, 500);
+        assert_eq!(call(format!("{base}/magnets"), json!({ "addon": "none", "title": {} })).await.0, 500);
         assert_eq!(call(format!("{base}/nothing"), json!({})).await.0, 500);
         let wrong = format!("{}/0000/downloads", base.rsplit_once('/').unwrap().0);
         assert_eq!(call(wrong, json!({})).await.0, 404);
         let log = std::fs::read_to_string(root.join("data").join("torrents.log")).unwrap();
-        assert!(log.contains("addon \"none\" \"search\" failed"), "{log}");
+        assert!(log.contains("addon \"none\" failed"), "{log}");
         assert!(log.contains("nothing failed: unknown command nothing"), "{log}");
         let _ = std::fs::remove_dir_all(root);
     }

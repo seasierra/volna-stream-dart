@@ -1,18 +1,12 @@
-# Builds the addons in addons\, each into a folder of its own under dist\addons, ready to be picked
-# with "Install from folder" in the app. With -Install they are also put where the app looks for them.
-param([switch]$Install)
+# Packs each addon in addons\ into dist\<id>.volna, ready to be installed from a file or put on a site.
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
-$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $PSScriptRoot 'addons\target' }
-cargo build --release --manifest-path addons\Cargo.toml --target-dir $target
-if ($LASTEXITCODE -ne 0) { throw 'the addons did not build' }
+New-Item -ItemType Directory -Force dist | Out-Null
 foreach ($manifest in Get-ChildItem addons\*\addon.json) {
-    $addon = Get-Content $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
-    $places = @(Join-Path $PSScriptRoot "dist\addons\$($addon.id)")
-    if ($Install) { $places += Join-Path $env:APPDATA "dev.volnastream\addons\$($addon.id)" }
-    foreach ($place in $places) {
-        New-Item -ItemType Directory -Force $place | Out-Null
-        Copy-Item $manifest, (Join-Path $target "release\$($addon.program)") $place
-        Write-Output $place
-    }
+    $id = (Get-Content $manifest -Raw -Encoding UTF8 | ConvertFrom-Json).id
+    # Compress-Archive only writes files named .zip.
+    $zip = Join-Path $PSScriptRoot "dist\$id.zip"
+    Compress-Archive -Path (Join-Path $manifest.DirectoryName '*') -DestinationPath $zip -Force
+    Move-Item $zip "dist\$id.volna" -Force
+    Write-Output (Join-Path $PSScriptRoot "dist\$id.volna")
 }

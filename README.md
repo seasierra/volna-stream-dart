@@ -3,8 +3,8 @@
 A desktop player that streams video from torrent files and magnet links while they download, and keeps them in a
 library with posters and descriptions from The Movie Database. Built with Flutter, media_kit (libmpv) and librqbit.
 
-[Addons](addons/README.md) find magnet links for a title. One comes with the source, apart from the app itself:
-RuTracker.
+Addons find magnet links for a title. They are packages that anyone can [write](addons/README.md), installed from a
+link or a file. One comes with the source, apart from the app itself: RuTracker.
 
 ## Requirements
 
@@ -26,12 +26,11 @@ and downloads libmpv.
 
 ## Addons
 
-    .\build-addons.ps1 -Install
+    .\build-addons.ps1
 
-builds the addons and puts them where the app looks for them, `%APPDATA%\dev.volnastream\addons`. Start the app
-again to see them. Without `-Install` they are only put in `dist\addons`, from where **Install from folder** in the
-app's **Addons** view takes them one at a time. That view also turns addons on and off and removes them. An addon
-is a program that runs with your rights, so install only those you trust.
+packs the RuTracker addon into `dist\rutracker.volna`. In the app, open **Addons** and choose **Install from file**, or
+paste a link to where the file was put. The app shows which sites an addon will reach before installing it. Addons
+are scripts that can reach those sites and nothing else on the PC.
 
 RuTracker was once part of the app: install its addon to get it back.
 
@@ -67,18 +66,17 @@ torrent client, the app uploads to other peers while it downloads, and they can 
 
     flutter test
     cargo test --manifest-path core/Cargo.toml
-    cargo test --manifest-path addons/Cargo.toml
 
 ## Layout
 
 - `lib/` interface; `backend.dart` talks to the core, `player.dart` plays
 - `core/src/catalog.rs` search and title pages from The Movie Database
 - `core/src/guess.rs` reads a title out of a torrent's name
-- `core/src/addons.rs` installs addons, starts them and passes them questions
+- `core/src/addons.rs` installs addons; `package.rs` reads them, `script.rs` runs them, `offers.rs` checks what they find
 - `core/src/torrent.rs` librqbit session and local streaming server
 - `core/src/swarm.rs` tells trackers when a torrent stops, and remembers its peers for the next start
 - `core/src/api.rs` the commands the interface calls, on a private loopback address
-- `addons/` the addons, built apart from the app
+- `addons/` the addons, packed apart from the app
 - `windows/` runner; its `CMakeLists.txt` also builds the core
 
 ## Data
@@ -88,7 +86,7 @@ torrent client, the app uploads to other peers while it downloads, and they can 
 - `%LOCALAPPDATA%\dev.volnastream\player.log` log of the latest playback
 - `%LOCALAPPDATA%\dev.volnastream\torrents.log` what was asked of the torrents, what failed and when each one
   changed state
-- `%LOCALAPPDATA%\dev.volnastream\addon-data` what addons keep
+- `%LOCALAPPDATA%\dev.volnastream\addons.log` what addons wrote and where they failed
 - `%APPDATA%\dev.volnastream\addons` installed addons
 - `%APPDATA%\dev.volnastream\settings.json` your sections, recent searches, the library's titles and the
   magnet links you chose

@@ -146,22 +146,42 @@ class Files {
   final List<VideoFile> files;
 }
 
-/// A program that finds magnet links for titles.
-class Addon {
-  Addon(Json json)
+/// What an addon's package says about it.
+class Manifest {
+  Manifest(Json json)
       : id = json['id'] as String,
         name = json['name'] as String,
         version = json['version'] as String,
         description = json['description'] as String,
+        author = json['author'] as String,
         provides = (json['provides'] as List).cast<String>(),
-        enabled = json['enabled'] as bool,
-        problem = json['problem'] as String?;
-  final String id, name, version, description;
+        hosts = (json['hosts'] as List).cast<String>();
+  final String id, name, version, description, author;
   final List<String> provides;
+
+  /// The only sites it can reach.
+  final List<String> hosts;
+}
+
+/// An installed script that finds magnet links for titles.
+class Addon {
+  Addon(Json json)
+      : id = json['id'] as String,
+        manifest = switch (json['manifest']) { final Json manifest => Manifest(manifest), _ => null },
+        enabled = json['enabled'] as bool,
+        source = json['source'] as String?,
+        problem = json['problem'] as String?;
+  final String id;
+
+  /// Null if the package cannot be used, for the reason in `problem`.
+  final Manifest? manifest;
   final bool enabled;
 
-  /// Why it cannot be used.
+  /// The link it was installed from, which may lead to a newer version by now.
+  final String? source;
   final String? problem;
+
+  String get name => manifest?.name ?? id;
 }
 
 /// A torrent in the user's library, and the title it was found to hold.
@@ -287,7 +307,7 @@ class AppModel extends ChangeNotifier {
   String addonsNote = '';
 
   /// Who is asked for a title's magnet links.
-  List<Addon> get finders => [for (final a in addons) if (a.enabled && a.provides.contains('magnets')) a];
+  List<Addon> get finders => [for (final a in addons) if (a.enabled && a.manifest!.provides.contains('magnets')) a];
 
   /// Whether a database key is saved; null until the core has said.
   bool? hasKey;
@@ -383,9 +403,6 @@ class AppModel extends ChangeNotifier {
 
   // Addons
 
-  Future<dynamic> _ask(Addon addon, String method, [Map<String, Object?> args = const {}]) =>
-      backend.call('ask_addon', {'addon': addon.id, 'method': method, 'args': args});
-
   Future<void> _loadAddons() async {
     try {
       addons = [for (final a in await backend.call('addons') as List) Addon(a as Json)];
@@ -397,12 +414,27 @@ class AppModel extends ChangeNotifier {
     if (info != null) unawaited(findOffers());
   }
 
-  /// Installs the addon in a folder, or a new copy of one.
-  Future<void> installAddon(String folder) => _changeAddon('install_addon', {'path': folder});
+  /// Reads the package in a file or at a link, for the user to see before it is installed. Null if
+  /// that failed, which `addonsNote` tells.
+  Future<Manifest?> readAddon(String source) async {
+    addonsNote = 'Reading the addon…';
+    notifyListeners();
+    Manifest? found;
+    try {
+      found = Manifest(await backend.call('read_addon', {'source': source}) as Json);
+      addonsNote = '';
+    } catch (error) {
+      addonsNote = '$error';
+    }
+    notifyListeners();
+    return found;
+  }
+
+  /// Installs the package just read, in place of an earlier version.
+  Future<void> installAddon(Manifest addon) => _changeAddon('install_addon', {'addon': addon.id});
 
   Future<void> enableAddon(Addon addon, bool enabled) => _changeAddon('enable_addon', {'addon': addon.id, 'enabled': enabled});
 
-  /// Removes an addon and what it saved.
   Future<void> removeAddon(Addon addon) => _changeAddon('remove_addon', {'addon': addon.id});
 
   Future<void> _changeAddon(String command, Map<String, Object?> args) async {
@@ -799,20 +831,28 @@ class AppModel extends ChangeNotifier {
     final asked = finders;
     if (asked.isEmpty) {
       offersNote = 'No addon that finds magnets is on.';
-    } else if (loaded.imdb == null) {
-      offersNote = 'TMDB has no IMDb id for this title, so no magnets can be listed.';
     } else if (series && season == null) {
       offersNote = 'No episodes are listed for this series.';
     } else {
       offersNote = 'Looking for magnets…';
       notifyListeners();
-      final wanted = {'imdb': loaded.imdb, 'season': series ? season : null, 'episode': series ? episode : null};
+      final item = loaded.item;
+      final wanted = {
+        'kind': item.kind,
+        'imdb': loaded.imdb,
+        'tmdb': item.id,
+        'title': item.title,
+        'original': item.original ?? item.title,
+        'year': item.date.length >= 4 ? int.tryParse(item.date.substring(0, 4)) : null,
+        'season': series ? season : null,
+        'episode': series ? episode : null,
+      };
       final problems = <String>[];
       final lists = await Future.wait([
         for (final addon in asked)
           () async {
             try {
-              return [for (final o in await _ask(addon, 'magnets', wanted) as List) Offer(o as Json)];
+              return [for (final o in await backend.call('magnets', {'addon': addon.id, 'title': wanted}) as List) Offer(o as Json)];
             } catch (error) {
               problems.add(asked.length > 1 ? '${addon.name}: $error' : '$error');
               return <Offer>[];

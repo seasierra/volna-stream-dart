@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 
 import '../model.dart';
 import '../theme.dart';
-import 'magnet_field.dart';
+import 'link_field.dart';
 
 /// The user's torrents and the titles they put here, as posters, which is what the app opens with.
 class LibraryView extends StatelessWidget {
@@ -133,7 +133,7 @@ class _AddTorrentState extends State<AddTorrent> {
 
   @override
   Widget build(BuildContext context) => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        MagnetField(widget.model.addMagnet),
+        LinkField(widget.model.addMagnet),
         const SizedBox(height: 8),
         OutlinedButton.icon(
           onPressed: _opening ? null : _openFile,

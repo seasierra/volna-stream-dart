@@ -1,422 +1,267 @@
-//! Addons: programs, each in a folder of its own with an `addon.json`, that answer questions the
-//! core has no answer to. `addons/README.md` describes how to write one.
-//!
-//! An addon is started when first asked something and spoken to over its standard input and output,
-//! one JSON object to a line.
+//! The installed addons. Each is kept as the package it came in, `<id>.volna`, with a note of its
+//! state beside it, `<id>.json`.
 
 use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    process::Stdio,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex as Lock,
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use anyhow::{bail, ensure, Context, Result};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
-    process::{Child, Command},
-    sync::{oneshot, Mutex},
+use serde_json::Value;
+
+use crate::{
+    journal::Journal,
+    offers::{self, Offer},
+    package::{valid_id, Manifest, Package, LIMIT},
+    script,
 };
 
-/// Long enough for an addon to try a slow site a few times.
-const PATIENCE: Duration = Duration::from_secs(90);
-const MANIFEST: &str = "addon.json";
-/// An addon with a file of this name in its folder is turned off.
-const OFF: &str = "off";
-#[derive(Serialize, Deserialize, Debug)]
-pub struct Manifest {
-    /// Also the name of the addon's folder.
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub version: String,
-    #[serde(default)]
-    pub description: String,
-    /// A file in the addon's folder.
-    pub program: String,
-    /// `magnets` is understood.
-    pub provides: Vec<String>,
+#[derive(Serialize, Deserialize, Default)]
+struct State {
+    off: bool,
+    /// The address it was installed from, where a newer version may be found.
+    source: Option<String>,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize)]
 pub struct Installed {
-    #[serde(flatten)]
-    pub manifest: Manifest,
+    pub id: String,
+    /// None if the package cannot be used, for the reason in `problem`.
+    pub manifest: Option<Manifest>,
     pub enabled: bool,
-    /// Why the addon cannot be used.
+    pub source: Option<String>,
     pub problem: Option<String>,
 }
 
-/// Safe as a folder name.
-fn valid(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
-fn manifest(folder: &Path) -> Result<Manifest> {
-    let bytes = fs::read(folder.join(MANIFEST)).with_context(|| format!("There is no readable {MANIFEST} in that folder"))?;
-    let manifest: Manifest = serde_json::from_slice(&bytes).with_context(|| format!("{MANIFEST} could not be understood"))?;
-    ensure!(valid(&manifest.id), "an addon's id is made of lower case letters, digits and hyphens");
-    let program = Path::new(&manifest.program);
-    ensure!(program.file_name() == Some(program.as_os_str()), "an addon's program is a file in its own folder");
-    ensure!(folder.join(program).is_file(), "the addon's program, {}, is missing", manifest.program);
-    Ok(manifest)
-}
-
-fn copy(from: &Path, to: &Path) -> Result<()> {
-    fs::create_dir_all(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let (kind, target) = (entry.file_type()?, to.join(entry.file_name()));
-        if kind.is_dir() {
-            copy(&entry.path(), &target)?;
-        } else if kind.is_file() {
-            fs::copy(entry.path(), target)?;
-        }
-    }
-    Ok(())
-}
-
-/// Removes a folder that may not be there.
-fn clear(folder: &Path) -> Result<()> {
-    if folder.exists() {
-        fs::remove_dir_all(folder).with_context(|| format!("could not remove {}", folder.display()))?;
-    }
-    Ok(())
-}
-
-type Answer = Result<Value, String>;
-/// Who waits for which answer; `None` once the addon has stopped.
-type Waiting = Arc<Lock<Option<HashMap<u64, oneshot::Sender<Answer>>>>>;
-
-#[derive(Deserialize)]
-struct Reply {
-    id: u64,
-    #[serde(default)]
-    result: Value,
-    error: Option<String>,
-}
-
-/// The conversation with one running addon.
-struct Link {
-    input: Mutex<Box<dyn AsyncWrite + Send + Unpin>>,
-    waiting: Waiting,
-    next: AtomicU64,
-}
-
-impl Link {
-    fn new(input: impl AsyncWrite + Send + Unpin + 'static, output: impl AsyncRead + Send + Unpin + 'static) -> Self {
-        let waiting: Waiting = Arc::new(Lock::new(Some(HashMap::new())));
-        let answered = waiting.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(output).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                // Anything else an addon prints is passed over.
-                let Ok(reply) = serde_json::from_str::<Reply>(&line) else { continue };
-                let asker = answered.lock().unwrap().as_mut().and_then(|w| w.remove(&reply.id));
-                if let Some(asker) = asker {
-                    let _ = asker.send(reply.error.map_or(Ok(reply.result), Err));
-                }
-            }
-            // Dropping the askers' senders tells them there will be no answer.
-            answered.lock().unwrap().take();
-        });
-        Self { input: Mutex::new(Box::new(input)), waiting, next: AtomicU64::new(1) }
-    }
-
-    fn open(&self) -> bool {
-        self.waiting.lock().unwrap().is_some()
-    }
-
-    async fn ask(&self, method: &str, args: Value) -> Result<Value> {
-        const STOPPED: &str = "The addon stopped before it answered.";
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let (send, answer) = oneshot::channel();
-        self.waiting.lock().unwrap().as_mut().context(STOPPED)?.insert(id, send);
-        let asked = async {
-            let line = format!("{}\n", json!({ "id": id, "method": method, "args": args }));
-            let mut input = self.input.lock().await;
-            input.write_all(line.as_bytes()).await.context(STOPPED)?;
-            input.flush().await.context(STOPPED)?;
-            drop(input);
-            answer.await.context(STOPPED)?.map_err(anyhow::Error::msg)
-        };
-        let outcome = tokio::time::timeout(PATIENCE, asked).await;
-        if let Some(waiting) = self.waiting.lock().unwrap().as_mut() {
-            waiting.remove(&id);
-        }
-        outcome.context("The addon did not answer in time.")?
-    }
-}
-
-struct Running {
-    link: Arc<Link>,
-    child: Child,
+/// A package that was read but waits for the user's word.
+struct Pending {
+    id: String,
+    bytes: Vec<u8>,
+    source: Option<String>,
 }
 
 pub struct Addons {
     folder: PathBuf,
-    /// Holds a folder for each addon to keep things in.
-    data: PathBuf,
-    /// Held while addons are started, changed or removed, so none starts from a half-copied folder.
-    running: Mutex<HashMap<String, Running>>,
+    pending: Mutex<Option<Pending>>,
+    /// Holds each addon's cookies while the app runs.
+    clients: Mutex<HashMap<String, Client>>,
+    /// What scripts write to the console, and where they fail.
+    log: Arc<Journal>,
+}
+
+fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let draft = path.with_extension("tmp");
+    fs::write(&draft, bytes)?;
+    fs::rename(draft, path).with_context(|| format!("could not save {}", path.display()))
+}
+
+async fn download(address: &str) -> Result<Vec<u8>> {
+    let client = Client::builder().user_agent("VolnaStream").https_only(true).timeout(Duration::from_secs(60)).build()?;
+    let mut answer = client.get(address).send().await.context("The addon could not be downloaded")?;
+    ensure!(answer.status().is_success(), "The addon could not be downloaded: the site answered {}", answer.status());
+    let mut bytes = Vec::new();
+    while let Some(part) = answer.chunk().await.context("The download was cut short")? {
+        bytes.extend_from_slice(&part);
+        ensure!(bytes.len() as u64 <= LIMIT, "The addon is too large");
+    }
+    Ok(bytes)
 }
 
 impl Addons {
-    pub fn new(folder: PathBuf, data: PathBuf) -> Self {
-        Self { folder, data, running: Mutex::default() }
+    pub fn new(folder: PathBuf, log: Journal) -> Self {
+        Self { folder, pending: Mutex::default(), clients: Mutex::default(), log: Arc::new(log) }
     }
 
     fn place(&self, id: &str) -> Result<PathBuf> {
-        ensure!(valid(id), "unknown addon");
-        let place = self.folder.join(id);
-        ensure!(place.is_dir(), "The addon {id} is not installed.");
+        ensure!(valid_id(id), "unknown addon");
+        let place = self.folder.join(format!("{id}.volna"));
+        ensure!(place.is_file(), "The addon {id} is not installed");
         Ok(place)
     }
 
-    /// Everything in the addons folder, by id. An addon that cannot be used is listed with the reason.
+    fn state(&self, id: &str) -> State {
+        fs::read(self.folder.join(format!("{id}.json"))).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    fn save_state(&self, id: &str, state: &State) -> Result<()> {
+        write(&self.folder.join(format!("{id}.json")), &serde_json::to_vec(state)?)
+    }
+
+    fn open(&self, id: &str) -> Result<Package> {
+        let package = Package::read(&fs::read(self.place(id)?)?)?;
+        ensure!(package.manifest.id == id, "the package is of another addon, {}", package.manifest.id);
+        Ok(package)
+    }
+
     pub fn list(&self) -> Vec<Installed> {
         let mut found: Vec<_> = fs::read_dir(&self.folder)
             .into_iter()
             .flatten()
             .flatten()
-            .filter_map(|entry| Some((entry.file_name().into_string().ok().filter(|n| valid(n))?, entry.path())))
-            .filter(|(_, place)| place.is_dir())
-            .map(|(id, place)| {
-                let read = manifest(&place).and_then(|m| {
-                    ensure!(m.id == id, "its folder should be named {}", m.id);
-                    Ok(m)
-                });
-                match read {
-                    Ok(manifest) => Installed { manifest, enabled: !place.join(OFF).exists(), problem: None },
-                    Err(error) => Installed {
-                        manifest: Manifest {
-                            name: id.clone(),
-                            id,
-                            version: String::new(),
-                            description: String::new(),
-                            program: String::new(),
-                            provides: Vec::new(),
-                        },
-                        enabled: false,
-                        problem: Some(format!("{error:#}")),
-                    },
-                }
+            .filter_map(|entry| Some(entry.file_name().to_str()?.strip_suffix(".volna")?.to_owned()))
+            .filter(|id| valid_id(id))
+            .map(|id| {
+                let (state, package) = (self.state(&id), self.open(&id));
+                let (manifest, problem) = match package {
+                    Ok(package) => (Some(package.manifest), None),
+                    Err(error) => (None, Some(format!("{error:#}"))),
+                };
+                Installed { enabled: !state.off && manifest.is_some(), source: state.source, id, manifest, problem }
             })
             .collect();
-        found.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
+        found.sort_by(|a, b| a.id.cmp(&b.id));
         found
     }
 
-    pub async fn ask(&self, id: &str, method: &str, args: Value) -> Result<Value> {
-        let link = self.link(id).await?;
-        link.ask(method, args).await
+    /// Reads the package in a file or at an `https://` address, for the user to see what it is
+    /// before `install` keeps it.
+    pub async fn read(&self, source: &str) -> Result<Manifest> {
+        let source = source.trim();
+        let (bytes, address) = if source.starts_with("https://") {
+            (download(source).await?, Some(source.to_owned()))
+        } else if source.contains("://") {
+            bail!("An addon's link starts with https://");
+        } else {
+            let size = fs::metadata(source).context("That file could not be read")?.len();
+            ensure!(size <= LIMIT, "The addon is too large");
+            (fs::read(source).context("That file could not be read")?, None)
+        };
+        let manifest = Package::read(&bytes)?.manifest;
+        *self.pending.lock().unwrap() = Some(Pending { id: manifest.id.clone(), bytes, source: address });
+        Ok(manifest)
     }
 
-    /// The conversation with an addon, which is started if it is not running.
-    async fn link(&self, id: &str) -> Result<Arc<Link>> {
-        let mut running = self.running.lock().await;
-        if let Some(found) = running.get(id).filter(|r| r.link.open()) {
-            return Ok(found.link.clone());
-        }
-        let place = self.place(id)?;
-        ensure!(!place.join(OFF).exists(), "The addon {id} is turned off.");
-        let manifest = manifest(&place)?;
-        let data = self.data.join(id);
-        fs::create_dir_all(&data)?;
-        let mut command = Command::new(place.join(&manifest.program));
-        command
-            .current_dir(&place)
-            .env("VOLNA_ADDON_DATA", &data)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        // No console window: this is CREATE_NO_WINDOW.
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000);
-        let mut child = command.spawn().with_context(|| format!("{} could not be started", manifest.name))?;
-        let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else { bail!("the addon cannot be spoken to") };
-        let link = Arc::new(Link::new(input, output));
-        running.insert(id.to_owned(), Running { link: link.clone(), child });
-        Ok(link)
+    /// Keeps the package last read, in place of an earlier version.
+    pub fn install(&self, id: &str) -> Result<()> {
+        let pending = self.pending.lock().unwrap().take_if(|p| p.id == id).context("The addon has to be read again")?;
+        fs::create_dir_all(&self.folder)?;
+        write(&self.folder.join(format!("{id}.volna")), &pending.bytes)?;
+        self.clients.lock().unwrap().remove(id);
+        self.save_state(id, &State { off: false, source: pending.source })
     }
 
-    /// Installs the addon in `source`, replacing an earlier copy but keeping what that one saved.
-    /// Returns its id.
-    pub async fn install(&self, source: &Path) -> Result<String> {
-        let id = manifest(source)?.id;
-        let mut running = self.running.lock().await;
-        // Copied aside first, so a failed copy leaves the earlier one whole.
-        let draft = self.folder.join(format!(".new-{id}"));
-        clear(&draft)?;
-        copy(source, &draft).context("the addon could not be copied")?;
-        stop(&mut running, &id).await;
-        let place = self.folder.join(&id);
-        clear(&place)?;
-        fs::rename(&draft, &place).context("the addon could not be put in place")?;
-        self.switch(&mut running, &id, true).await?;
-        Ok(id)
+    pub fn enable(&self, id: &str, enabled: bool) -> Result<()> {
+        self.place(id)?;
+        self.save_state(id, &State { off: !enabled, ..self.state(id) })
     }
 
-    pub async fn enable(&self, id: &str, enabled: bool) -> Result<()> {
-        self.switch(&mut *self.running.lock().await, id, enabled).await
-    }
-
-    async fn switch(&self, running: &mut HashMap<String, Running>, id: &str, enabled: bool) -> Result<()> {
-        let mark = self.place(id)?.join(OFF);
-        if !enabled {
-            fs::write(mark, "")?;
-            stop(running, id).await;
-            return Ok(());
-        }
-        if mark.exists() {
-            fs::remove_file(mark)?;
-        }
+    pub fn remove(&self, id: &str) -> Result<()> {
+        fs::remove_file(self.place(id)?)?;
+        let _ = fs::remove_file(self.folder.join(format!("{id}.json")));
+        self.clients.lock().unwrap().remove(id);
         Ok(())
     }
 
-    /// Removes an addon and what it saved.
-    pub async fn remove(&self, id: &str) -> Result<()> {
-        let mut running = self.running.lock().await;
-        let place = self.place(id)?;
-        stop(&mut running, id).await;
-        clear(&place)?;
-        clear(&self.data.join(id))
-    }
-}
-
-/// Ends an addon's program and waits until it is gone, so that its files can be replaced.
-async fn stop(running: &mut HashMap<String, Running>, id: &str) {
-    if let Some(mut addon) = running.remove(id) {
-        let _ = addon.child.kill().await;
+    /// Asks an addon for the magnet links there are for a title.
+    pub async fn magnets(&self, id: &str, title: Value) -> Result<Vec<Offer>> {
+        let package = self.open(id)?;
+        ensure!(!self.state(id).off, "The addon {id} is turned off");
+        let known = self.clients.lock().unwrap().get(id).cloned();
+        let client = match known {
+            Some(client) => client,
+            None => {
+                let client = script::client(&package.manifest)?;
+                self.clients.lock().unwrap().insert(id.to_owned(), client.clone());
+                client
+            }
+        };
+        let (log, name) = (self.log.clone(), id.to_owned());
+        let answer = script::call(package, client, "magnets", title, Arc::new(move |text| log.write(&format!("{name}: {text}")))).await?;
+        let (found, wrong) = offers::check(answer).map_err(anyhow::Error::msg)?;
+        for problem in wrong {
+            self.log.write(&format!("{id}: {problem}"));
+        }
+        Ok(found)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::package::pack;
+    use serde_json::json;
 
-    fn write(folder: &Path, id: &str, provides: &str, program: &str) {
-        fs::create_dir_all(folder).unwrap();
-        fs::write(folder.join("program"), program).unwrap();
-        let text = json!({ "id": id, "name": id, "program": "program", "provides": [provides] });
-        fs::write(folder.join(MANIFEST), text.to_string()).unwrap();
-        #[cfg(unix)]
-        fs::set_permissions(folder.join("program"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    fn package(id: &str, version: &str) -> Vec<u8> {
+        let manifest = json!({ "api": 1, "id": id, "name": id, "version": version, "provides": ["magnets"] }).to_string();
+        let main = format!("export const magnets = ({{ title }}) => [{{ title: title + ' {version}', magnet: 'magnet:?xt=urn:btih:{}' }}, {{}}]", "a".repeat(40));
+        pack(&[("addon.json", &manifest), ("main.js", &main)])
     }
 
-    fn root(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("volna-core-test-addons-{name}-{}", std::process::id()));
+    #[tokio::test]
+    async fn installs_asks_and_removes() {
+        let root = std::env::temp_dir().join(format!("volna-core-test-addons-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        root
-    }
-
-    #[tokio::test]
-    async fn matches_answers_to_questions() {
-        let (ours, theirs) = tokio::io::duplex(4096);
-        let (output, input) = tokio::io::split(ours);
-        let link = Link::new(input, output);
-        let (read, mut write) = tokio::io::split(theirs);
-        // Answers two questions in the wrong order, with noise between, then leaves.
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(read).lines();
-            let mut asked = Vec::new();
-            for _ in 0..2 {
-                asked.push(serde_json::from_str::<Value>(&lines.next_line().await.unwrap().unwrap()).unwrap());
-            }
-            for question in asked.iter().rev() {
-                let reply = match question["method"].as_str().unwrap() {
-                    "echo" => json!({ "id": question["id"], "result": question["args"] }),
-                    _ => json!({ "id": question["id"], "error": "cannot" }),
-                };
-                write.write_all(format!("noise\n{reply}\n").as_bytes()).await.unwrap();
-            }
-            lines.next_line().await.unwrap();
-        });
-        let (echo, other) = tokio::join!(link.ask("echo", json!({ "a": 1 })), link.ask("other", json!(null)));
-        assert_eq!(echo.unwrap(), json!({ "a": 1 }));
-        assert_eq!(other.unwrap_err().to_string(), "cannot");
-        assert!(link.open());
-        assert!(link.ask("last", json!(null)).await.unwrap_err().to_string().contains("stopped"));
-        assert!(!link.open());
-    }
-
-    #[tokio::test]
-    async fn installs_switches_and_removes() {
-        let root = root("install");
-        let addons = Addons::new(root.join("addons"), root.join("data"));
+        fs::create_dir_all(&root).unwrap();
+        let addons = Addons::new(root.join("addons"), Journal::open(root.join("addons.log")));
         assert!(addons.list().is_empty());
-        write(&root.join("one"), "first", "magnets", "old");
-        write(&root.join("two"), "second", "magnets", "");
-        write(&root.join("three"), "finder", "magnets", "");
-        for source in ["one", "three", "two"] {
-            addons.install(&root.join(source)).await.unwrap();
-        }
-        let state = || addons.list().into_iter().map(|a| (a.manifest.id, a.enabled)).collect::<Vec<_>>();
-        let expect = |on: [bool; 3]| ["finder", "first", "second"].map(str::to_owned).into_iter().zip(on).collect::<Vec<_>>();
-        assert_eq!(state(), expect([true, true, true]));
-        addons.enable("finder", false).await.unwrap();
-        assert_eq!(state(), expect([false, true, true]));
-        assert!(addons.ask("finder", "magnets", json!({})).await.unwrap_err().to_string().contains("turned off"));
+        let file = root.join("some file.volna");
+        let path = file.to_str().unwrap();
+        fs::write(&file, package("one", "1")).unwrap();
+        assert_eq!(addons.read(path).await.unwrap().version, "1");
+        assert!(addons.list().is_empty(), "nothing is kept before the user agrees");
+        assert!(addons.install("other").is_err());
+        addons.install("one").unwrap();
+        assert!(addons.install("one").is_err(), "once");
+        let ask = || addons.magnets("one", json!({ "title": "Film" }));
+        assert_eq!(ask().await.unwrap()[0].title, "Film 1");
+        assert!(fs::read_to_string(root.join("addons.log")).unwrap().contains("one: result 1 is left out"));
 
-        // A new copy replaces the program and keeps what the addon saved.
-        let saved = root.join("data").join("first").join("key");
-        fs::create_dir_all(saved.parent().unwrap()).unwrap();
-        fs::write(&saved, "k").unwrap();
-        write(&root.join("one"), "first", "magnets", "new");
-        assert_eq!(addons.install(&root.join("one")).await.unwrap(), "first");
-        assert_eq!(fs::read_to_string(root.join("addons/first/program")).unwrap(), "new");
-        assert!(saved.exists());
-        addons.remove("first").await.unwrap();
-        assert!(!saved.exists() && !root.join("addons/first").exists());
-        assert!(addons.remove("../data").await.is_err());
-        let _ = fs::remove_dir_all(root);
-    }
+        addons.enable("one", false).unwrap();
+        assert!(!addons.list()[0].enabled);
+        assert!(ask().await.unwrap_err().to_string().contains("turned off"));
+        fs::write(&file, package("one", "2")).unwrap();
+        addons.read(path).await.unwrap();
+        addons.install("one").unwrap();
+        assert_eq!(ask().await.unwrap()[0].title, "Film 2", "a new version is on");
 
-    #[tokio::test]
-    async fn refuses_what_is_not_an_addon() {
-        let root = root("refuse");
-        let addons = Addons::new(root.join("addons"), root.join("data"));
-        fs::create_dir_all(root.join("empty")).unwrap();
-        assert!(addons.install(&root.join("empty")).await.is_err());
-        write(&root.join("escaping"), "../x", "magnets", "");
-        assert!(addons.install(&root.join("escaping")).await.is_err());
-        write(&root.join("outside"), "outside", "magnets", "");
-        fs::write(root.join("outside").join(MANIFEST), r#"{"id":"outside","name":"x","program":"../program","provides":[]}"#).unwrap();
-        fs::write(root.join("program"), "").unwrap();
-        assert!(addons.install(&root.join("outside")).await.is_err());
-        // Put there by hand and broken, it is listed with the reason.
-        write(&root.join("addons").join("misplaced"), "other", "magnets", "");
+        fs::write(root.join("addons/broken.volna"), "x").unwrap();
         let listed = addons.list();
-        assert_eq!((listed.len(), listed[0].enabled), (1, false));
-        assert!(listed[0].problem.as_ref().unwrap().contains("named other"), "{:?}", listed[0].problem);
+        assert_eq!((listed[0].id.as_str(), listed[0].enabled, listed[0].problem.is_some()), ("broken", false, true));
+        for id in ["broken", "one"] {
+            addons.remove(id).unwrap();
+        }
+        assert_eq!(fs::read_dir(root.join("addons")).unwrap().count(), 0);
+        for wrong in ["http://a.test/x.volna", "/no/such/file"] {
+            assert!(addons.read(wrong).await.is_err(), "{wrong}");
+        }
+        assert!(addons.remove("../one").is_err());
         let _ = fs::remove_dir_all(root);
     }
 
-    /// Runs a real program, which has to survive neither a crash nor being turned off.
-    #[cfg(unix)]
+    /// The addon that comes with the source, on an answer like Torrentio's.
     #[tokio::test]
-    async fn runs_a_program_and_starts_it_again() {
-        let root = root("run");
-        let addons = Addons::new(root.join("addons"), root.join("data"));
-        // Gives its process number and data folder as the first answer, then leaves at the second question.
-        let script = "#!/bin/sh\nread line\necho \"{\\\"id\\\":1,\\\"result\\\":[$$,\\\"$VOLNA_ADDON_DATA\\\"]}\"\nread line\n";
-        write(&root.join("source"), "script", "magnets", script);
-        addons.install(&root.join("source")).await.unwrap();
-        let first = addons.ask("script", "magnets", json!({})).await.unwrap();
-        assert_eq!(first[1], json!(root.join("data").join("script")));
-        assert!(addons.ask("script", "magnets", json!({})).await.unwrap_err().to_string().contains("stopped"));
-        let second = addons.ask("script", "magnets", json!({})).await.unwrap();
-        assert_ne!(first[0], second[0], "started again");
-        addons.enable("script", false).await.unwrap();
-        assert!(!Path::new(&format!("/proc/{}", second[0])).exists(), "turned off, it does not keep running");
-        let _ = fs::remove_dir_all(root);
+    async fn rutracker_reads_the_list() {
+        let main = include_str!("../../addons/rutracker/main.js");
+        let answer = json!({ "streams": [
+            { "name": "Torrentio\n1080p", "title": "A Film [1080p]\n👤 3 💾 1.5 GB ⚙️ Rutracker", "infoHash": "A".repeat(40) },
+            { "name": "Torrentio\n4k", "title": "A Series / Season 1\nEpisode 2.mkv\n👤 53 💾 700 MB ⚙️ Rutracker\n🇬🇧", "infoHash": "b".repeat(40),
+              "fileIdx": 1, "sources": ["tracker:http://t.test/ann?magnet", "dht:abc"] },
+            { "title": "No torrent", "url": "https://example.test" },
+        ] });
+        // In place of the site, a fetch that remembers what it was asked and fails once.
+        let fake = format!(
+            "let tries = 0; globalThis.fetch = async (url) => {{ console.log(url); return {{ ok: tries++ > 0, status: 502, json: async () => ({answer}) }} }};
+            export {{ magnets }} from './rutracker.js';"
+        );
+        let package = Package::read(&pack(&[("addon.json", include_str!("../../addons/rutracker/addon.json")), ("main.js", &fake), ("rutracker.js", main)])).unwrap();
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let log = said.clone();
+        let client = script::client(&package.manifest).unwrap();
+        let title = json!({ "kind": "tv", "imdb": "tt0903747", "season": 1, "episode": 2 });
+        let answer = script::call(package, client, "magnets", title, Arc::new(move |t| log.lock().unwrap().push(t.to_owned()))).await.unwrap();
+        assert_eq!(said.lock().unwrap()[1], "https://torrentio.strem.fun/providers=rutracker/stream/series/tt0903747:1:2.json");
+        let (found, wrong) = offers::check(answer).unwrap();
+        assert_eq!((found.len(), wrong.len()), (2, 0));
+        let series = &found[0];
+        assert_eq!((series.title.as_str(), series.filename.as_deref(), series.file), ("A Series / Season 1", Some("Episode 2.mkv"), Some(1)));
+        assert_eq!((series.quality.as_str(), series.seeders, series.size), ("4k", Some(53), Some(700 * 1024 * 1024)));
+        assert!(series.magnet.ends_with("&dn=A%20Series%20%2F%20Season%201&tr=http%3A%2F%2Ft.test%2Fann%3Fmagnet"), "{}", series.magnet);
+        let film = &found[1];
+        assert_eq!((film.hash.clone(), film.filename.as_deref(), film.seeders, film.size), ("a".repeat(40), None, Some(3), Some(1_610_612_736)));
     }
 }

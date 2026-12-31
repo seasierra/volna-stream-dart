@@ -15,13 +15,16 @@ Map<String, dynamic> film(int id, String title, {int votes = 120}) => <String, d
       'rating': 7.25, 'votes': votes, 'genres': <dynamic>['Drama'], 'poster': null,
     };
 
-Map<String, dynamic> addon(String id, String provides, {bool enabled = true}) => <String, dynamic>{
-      'id': id, 'name': 'The $id', 'version': '1.0.0', 'description': 'What $id does.', 'program': 'x.exe', 'provides': <dynamic>[provides],
-      'enabled': enabled, 'problem': null,
+Map<String, dynamic> manifest(String id, [String version = '1.0.0']) => <String, dynamic>{
+      'id': id, 'name': 'The $id', 'version': version, 'description': 'What $id does.', 'author': 'Someone',
+      'provides': <dynamic>['magnets'], 'hosts': <dynamic>['$id.test'],
     };
 
+Map<String, dynamic> addon(String id, {bool enabled = true, String? source}) =>
+    <String, dynamic>{'id': id, 'manifest': manifest(id), 'enabled': enabled, 'source': source, 'problem': null};
+
 class FakeBackend implements Backend {
-  var addons = [addon('finder', 'magnets')];
+  var addons = [addon('finder')];
   /// Answers `magnets` for one addon; the others give the usual list.
   final finds = <String, List<dynamic>>{};
   var videos = 2;
@@ -56,21 +59,18 @@ class FakeBackend implements Backend {
     switch (command) {
       case 'addons':
         return addons;
-      case 'ask_addon':
-        final asked = addons.singleWhere((a) => a['id'] == args['addon']);
-        if (asked['enabled'] != true) throw BackendError('turned off');
-        if (args['method'] == 'magnets' && finds[args['addon']] != null) return finds[args['addon']];
-        return call(args['method']! as String, args['args']! as Map<String, Object?>);
       case 'enable_addon':
         addons = [for (final a in addons) a['id'] == args['addon'] ? {...a, 'enabled': args['enabled']} : a];
         return null;
       case 'remove_addon':
         addons = [for (final a in addons) if (a['id'] != args['addon']) a];
         return null;
+      case 'read_addon':
+        if (args['source'] == 'https://a.test/finder.volna') return manifest('finder');
+        throw BackendError('That is not an addon package');
       case 'install_addon':
-        if (args['path'] != 'good') throw BackendError('There is no readable addon.json in that folder.');
-        addons = [...addons, addon('finder', 'magnets')];
-        return 'finder';
+        addons = [for (final a in addons) if (a['id'] != args['addon']) a, addon(args['addon']! as String, source: 'https://a.test/finder.volna')];
+        return null;
       case 'stream_url':
         throw BackendError('no player in tests');
       case 'has_key':
@@ -116,6 +116,7 @@ class FakeBackend implements Backend {
         if (args['torrent'] == 0) return null;
         return <String, dynamic>{'item': <String, dynamic>{...film(7, 'Sample series'), 'kind': 'tv'}, 'season': 2, 'episode': 3};
       case 'magnets':
+        if (finds[args['addon']] != null) return finds[args['addon']];
         if (offline) throw BackendError('Torrentio could not be reached');
         return <dynamic>[
           <String, dynamic>{
@@ -212,10 +213,13 @@ void main() {
     await model.select(Item(<String, dynamic>{...film(7, 'A series'), 'kind': 'tv'}));
     await Future<void>.delayed(Duration.zero);
     expect((model.season, model.episode), (1, 1), reason: 'specials are not where a series starts');
-    expect(backend.sent['magnets'], {'imdb': 'tt0000007', 'season': 1, 'episode': 1});
+    expect(backend.sent['magnets'], {
+      'addon': 'finder',
+      'title': {'kind': 'tv', 'imdb': 'tt0000007', 'tmdb': 7, 'title': 'A series', 'original': 'A series', 'year': 2024, 'season': 1, 'episode': 1},
+    });
     model.chooseEpisode(3);
     await Future<void>.delayed(Duration.zero);
-    expect(backend.sent['magnets'], {'imdb': 'tt0000007', 'season': 1, 'episode': 3});
+    expect((backend.sent['magnets']!['title']! as Map)['episode'], 3);
     await model.choose(model.offers!.single);
     expect(model.isChosen(model.offers!.single), true);
 
@@ -236,7 +240,7 @@ void main() {
           'hash': hash, 'title': hash, 'filename': null, 'file': null, 'quality': '', 'seeders': seeders, 'size': null, 'magnet': 'magnet:?xt=urn:btih:$hash',
         };
     final backend = FakeBackend();
-    backend.addons.addAll([addon('other', 'magnets'), addon('off', 'magnets', enabled: false)]);
+    backend.addons.addAll([addon('other'), addon('off', enabled: false)]);
     backend.finds['finder'] = <dynamic>[offer('a', 5), offer('b', null)];
     backend.finds['other'] = <dynamic>[offer('c', 9), offer('a', 5)];
     final model = AppModel(backend: backend, player: PlayerModel());
@@ -328,7 +332,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Open torrent file'), findsOneWidget);
     expect(find.text('Sample download'), findsOneWidget);
-    expect(backend.calls, isNot(contains('ask_addon')));
+    expect(backend.calls, isNot(contains('magnets')));
 
     // A single video starts by itself; what goes wrong is told here.
     backend.videos = 1;
@@ -362,13 +366,29 @@ void main() {
     await tester.tap(find.byTooltip('Addons'));
     await tester.pumpAndSettle();
     expect(find.textContaining('None installed'), findsOneWidget);
-    await model.installAddon('bad');
+    Future<void> install(String link) async {
+      await tester.enterText(find.byType(TextField).last, link);
+      await tester.tap(find.text('Install'));
+      await tester.pumpAndSettle();
+    }
+
+    await install('https://a.test/page');
+    expect(find.text('That is not an addon package'), findsOneWidget);
+    await install('https://a.test/finder.volna');
+    expect(find.textContaining('not an addon package'), findsNothing);
+    expect(find.textContaining('finder.test'), findsOneWidget, reason: 'told before it is installed');
+    await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('no readable addon.json'), findsOneWidget);
-    await model.installAddon('good');
+    expect(backend.calls, isNot(contains('install_addon')));
+    await install('https://a.test/finder.volna');
+    await tester.tap(find.widgetWithText(FilledButton, 'Install'));
     await tester.pumpAndSettle();
     expect(find.text('What finder does.'), findsOneWidget);
-    expect(find.textContaining('no readable addon.json'), findsNothing);
+    await tester.tap(find.text('Update'));
+    await tester.pumpAndSettle();
+    expect(find.text('Replace The finder?'), findsOneWidget);
+    await tester.tap(find.text('Replace'));
+    await tester.pumpAndSettle();
     await tester.tap(find.byType(Switch));
     await tester.pumpAndSettle();
     expect((model.addons.length, model.finders.length), (1, 0));
@@ -440,7 +460,7 @@ void main() {
     await press(find.text('All sections'));
     await press(find.text('Sample film'));
 
-    expect(backend.sent['magnets'], {'imdb': 'tt0000001', 'season': null, 'episode': null});
+    expect(backend.sent['magnets']!['title'], containsPair('season', null));
     expect(inPanel(find.byType(TextField)), findsNothing);
     expect(inPanel(find.text('1080p · 1 seeder · 100 B')), findsOneWidget);
     expect(backend.calls, isNot(contains('add_magnet')));
